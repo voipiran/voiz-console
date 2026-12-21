@@ -14,6 +14,7 @@
 
 فایل‌های زیر را با نسخهٔ عمومی پیش از همگام‌سازی به‌صورت Git blob مقایسه کنید. محتوای آن‌ها باید عیناً بماند.
 
+- `README.md`، راهنمای اختصاصی ویپ ایران، باید عیناً حفظ شود.
 - `install-console.sh` و `install.sh`
 - `start.sh` و کل `voipiran-patch/`
 - `scripts/prepare-offline-assets.sh`
@@ -31,7 +32,7 @@
 - متن انگلیسی و جای‌گذارهایی مانند `{{brand}}` و `{{files}}` را مقایسه کنید. ترجمهٔ قدیمی نباید جای‌گذار مورد نیاز نسخهٔ جدید را حذف کند.
 - `frontend/src/i18n/index.ts` باید فارسی را برای کاربر بدون انتخاب ذخیره‌شده پیش‌فرض قرار دهد و برای فارسی و عربی جهت RTL را فعال کند. سایر زبان‌ها و پشتیبانی نام تجاری OpDesk را حفظ کنید.
 - CSS و مؤلفه‌های جدید را با RTL بررسی کنید. کل فایل‌های CSS یا مؤلفه‌های قدیمی را روی نسخهٔ جدید کپی نکنید. به‌ویژه ترتیب صفحه‌کلید شماره‌گیر باید LTR بماند.
-- راهنمای نصب `README.md` باید کاربران این مخزن را به `install-console.sh` هدایت کند. دستور نصب مستقیم OpDesk را به‌عنوان روش نصب ویپ ایران معرفی نکنید.
+- راهنمای نصب `README.md` را از نسخهٔ عمومی پیش از همگام‌سازی عیناً حفظ کنید. آن را با README پروژهٔ OpDesk جایگزین یا بازنویسی نکنید. تغییر محتوای آن فقط با درخواست مالک انجام شود.
 
 ## مراحل کار
 
@@ -76,8 +77,8 @@ git status
 برای بازگرداندن فایل‌های نصب محافظت‌شده از نسخهٔ پیشین، فقط مسیرهای موجود را از `BASE` بازیابی کنید.
 
 ~~~powershell
-git restore --source=BASE --staged --worktree -- install-console.sh install.sh start.sh voipiran-patch scripts/prepare-offline-assets.sh .gitattributes
-git diff --cached BASE -- install-console.sh install.sh start.sh voipiran-patch scripts/prepare-offline-assets.sh .gitattributes
+git restore --source=BASE --staged --worktree -- README.md install-console.sh install.sh start.sh voipiran-patch scripts/prepare-offline-assets.sh .gitattributes
+git diff --cached BASE -- README.md install-console.sh install.sh start.sh voipiran-patch scripts/prepare-offline-assets.sh .gitattributes
 ~~~
 
 فایل‌های محافظت‌شدهٔ دیگر و دارایی‌های آفلاین را نیز جداگانه بررسی کنید. تفاوت مجاز دارایی‌ها باید توضیح‌پذیر و آزمایش‌شده باشد. اگر ادغام نیازمند تغییر اسکریپت نصب است، توقف کنید و موضوع را با مالک پروژه مطرح کنید.
