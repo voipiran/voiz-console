@@ -24,10 +24,13 @@ import { getBridge, liveExtensions, liveQueues, type LiveScope } from '../../cor
 import { getLogger, pyStr } from '../../core/logger';
 import { createTask, nowIso, truthy } from '../../core/py';
 import { runtime } from '../../core/runtime';
+import { recordAudit } from '../../core/audit';
+import { canControlExtension, filterLiveState, isUnrestricted } from '../../core/scope';
 import { authenticateWsToken, type Principal } from '../../core/security';
 import * as dbm from '../../db/db-manager';
 import { extFromInterface, normalizeInterface, sameNumber, type AMIExtensionsMonitor } from '../../services/ami';
 import { NOT_READY_REASON_ERROR } from '../../services/agent-state';
+import { reloadExtensions } from '../../services/extensions-sync';
 
 const log = getLogger('api.routes.ws');
 
@@ -137,6 +140,9 @@ export function scopeFromPrincipal(p: Principal): LiveScope {
     allowed_queue_names: p.allowed_queue_names,
     live_agent_extensions: p.live_agent_extensions,
     live_queue_names: p.live_queue_names,
+    history_windows: p.history_windows,
+    control_agent_extensions: p.control_agent_extensions,
+    presence_only: p.presence_only,
   };
 }
 
@@ -158,19 +164,20 @@ export function scopeCanAccessQueue(scope: LiveScope | null | undefined, queue: 
 }
 
 /**
- * Control / monitor actions on an extension (hangup, transfer, take_over, listen,
- * whisper, barge, agent_*). Agents may VIEW their group but CONTROL only their own
- * extension; supervisors control what they can see; admins everything.
+ * Control actions on an extension (hangup, transfer, take_over, agent_*). Agents may VIEW
+ * their group but CONTROL only their own extension; supervisors the extensions of their
+ * assignments that allow control (a view-only one lets them watch and listen, not act);
+ * admins everything.
  */
 export function scopeCanControlExtension(scope: LiveScope | null | undefined, ext: unknown): boolean {
-  if (scope && scope.role === 'agent') return pyStr(ext).trim() === String(scope.extension || '').trim();
-  return scopeCanAccessExtension(scope, ext);
+  return canControlExtension(scope, ext);
 }
 
 /**
  * Queue membership actions (add/remove/pause/unpause) on member `iface` of `queue`.
  * Agents may only act on their OWN member (any interface form) of a queue they can see;
- * supervisors on any member of a queue in scope; admins anywhere.
+ * supervisors on a member of their own team in a queue in scope (an agent of another group who
+ * also serves the queue is not theirs to pause or remove); admins anywhere.
  */
 export function scopeCanControlQueueMember(scope: LiveScope | null | undefined, queue: unknown, iface: unknown): boolean {
   if (scope && scope.role === 'agent') {
@@ -178,7 +185,8 @@ export function scopeCanControlQueueMember(scope: LiveScope | null | undefined, 
     if (!own || extFromInterface(pyStr(iface)) !== own) return false;
     return scopeCanAccessQueue(scope, queue);
   }
-  return scopeCanAccessQueue(scope, queue);
+  // Unrestricted scopes pass the extension check whatever the interface.
+  return scopeCanAccessQueue(scope, queue) && (isUnrestricted(scope) || canControlExtension(scope, extFromInterface(pyStr(iface))));
 }
 
 /**
@@ -233,7 +241,9 @@ export function supervisionRefusal(
   if (supervisor !== own && !(scope.role === 'admin' && monitor.monitored.has(supervisor))) {
     return 'Supervise from your own extension';
   }
-  if (!scopeCanControlExtension(scope, target)) return 'Not allowed to monitor this extension';
+  // Seeing the extension is enough: a view-only assignment still lets them listen (per the
+  // modes above), it never lets them act on the call.
+  if (!scopeCanAccessExtension(scope, target) || scope.presence_only) return 'Not allowed to monitor this extension';
   return null;
 }
 
@@ -264,12 +274,6 @@ export async function transferTarget(
     log.debug('click-to-call context lookup failed: %s', e);
   }
   return allowed.has(ctx) ? { context: ctx, priority: prio } : null;
-}
-
-function sameSet(a: Set<string>, b: Set<string>): boolean {
-  if (a.size !== b.size) return false;
-  for (const x of a) if (!b.has(x)) return false;
-  return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -383,7 +387,7 @@ export async function websocketEndpoint(websocket: WebSocket, request: IncomingM
     const bridge = getBridge();
     if (bridge) {
       const state = await bridge.getCurrentState(liveExtensions(scope), liveQueues(scope));
-      await runtime.manager.sendPersonal(websocket, { type: 'initial_state', data: state, timestamp: nowIso() });
+      await runtime.manager.sendPersonal(websocket, { type: 'initial_state', data: filterLiveState(scope, state), timestamp: nowIso() });
     }
     for (;;) {
       const data = await inbox.receive();
@@ -422,6 +426,21 @@ function actionResult(action: string, success: boolean, message?: string | null)
   return out;
 }
 
+/**
+ * Audit a live action on someone else's extension or call (allowed or refused). Acting on
+ * one's own phone is not recorded; supervision always is.
+ */
+function auditLive(scope: LiveScope, action: string, target: string, allowed: boolean, detail?: Record<string, unknown>): void {
+  const own = String(scope.extension || '').trim();
+  const supervise = action === 'listen' || action === 'whisper' || action === 'barge';
+  if (!supervise && target && target === own) return;
+  recordAudit(allowed ? 'live' : 'denied', 'live_action', { extension: scope.extension, username: scope.username as string, user_id: scope.user_id as number }, {
+    entityId: target || null,
+    summary: `WS ${action} ${target}`,
+    detail: { action, target, allowed, ...(detail ?? {}) },
+  });
+}
+
 async function broadcastNow(): Promise<void> {
   const bridge = getBridge();
   if (bridge) await bridge.broadcastStateNow();
@@ -445,7 +464,7 @@ export async function handleClientMessage(websocket: WebSocket, message: unknown
         const bridge = getBridge();
         if (bridge) {
           const state = await bridge.getCurrentState(liveExtensions(scope), liveQueues(scope));
-          await send({ type: 'state_update', data: state, timestamp: nowIso() });
+          await send({ type: 'state_update', data: filterLiveState(scope, state), timestamp: nowIso() });
         }
         return;
       }
@@ -458,19 +477,7 @@ export async function handleClientMessage(websocket: WebSocket, message: unknown
         }
         // Reconcile extensions with the PBX (refresh names; prune removed ones only when the
         // extension set really changed), then resync live status, calls and queues.
-        const extensions = await dbm.getExtensionsFromDb();
-        if (extensions !== null && extensions !== undefined) {
-          const names = await dbm.getExtensionNamesFromDb();
-          const fresh = new Set(extensions.map((e) => String(e)));
-          const bridge = getBridge();
-          if (bridge) {
-            bridge.extensionNames = names;
-            bridge.invalidateNames();
-          }
-          const changed = !sameSet(fresh, monitor.monitored);
-          monitor.monitored = fresh;
-          await dbm.syncAgentsFromExtensions([...fresh], names, changed);
-        }
+        await reloadExtensions(monitor);
         await monitor.loadDeviceTechs();
         await monitor.syncExtensionStatuses();
         await monitor.syncActiveCalls();
@@ -497,6 +504,7 @@ export async function handleClientMessage(websocket: WebSocket, message: unknown
         const target = pyStr(get(m, 'target', '') ?? '').trim();
         if (!supervisor || !target) return;
         const refusal = supervisionRefusal(scope, monitor, action, supervisor, target);
+        auditLive(scope, action, target, !refusal, { supervisor, ...(refusal ? { reason: refusal } : {}) });
         if (refusal) {
           await send(actionResult(action, false, refusal));
           return;
@@ -507,13 +515,13 @@ export async function handleClientMessage(websocket: WebSocket, message: unknown
           let result: boolean;
           let verb: string;
           if (action === 'listen') {
-            result = await monitor.listenToCall(supervisor, target);
+            result = await monitor.listenToCall(supervisor, target, scope.user_id as number | null);
             verb = 'listening to';
           } else if (action === 'whisper') {
-            result = await monitor.whisperToCall(supervisor, target);
+            result = await monitor.whisperToCall(supervisor, target, scope.user_id as number | null);
             verb = 'whispering to';
           } else {
-            result = await monitor.bargeIntoCall(supervisor, target);
+            result = await monitor.bargeIntoCall(supervisor, target, scope.user_id as number | null);
             verb = 'barging into';
           }
           await send(actionResult(action, result, `${result ? 'Started' : 'Failed to start'} ${verb} ${target}`));
@@ -523,7 +531,9 @@ export async function handleClientMessage(websocket: WebSocket, message: unknown
       case 'hangup': {
         const target = pyStr(get(m, 'target', '') ?? '');
         if (!target) return;
-        if (!scopeCanControlExtension(scope, target)) {
+        const mayHangup = scopeCanControlExtension(scope, target);
+        auditLive(scope, 'hangup', target, mayHangup);
+        if (!mayHangup) {
           await send(actionResult('hangup', false, 'Not allowed to control this extension'));
           return;
         }
@@ -540,6 +550,7 @@ export async function handleClientMessage(websocket: WebSocket, message: unknown
           return;
         }
         const owner = transferSourceOwner(scope, monitor, source, pyStr(get(m, 'ext', '') ?? ''));
+        auditLive(scope, 'transfer', owner ?? source, !!owner, { source, destination });
         if (!owner) {
           await send(actionResult('transfer', false, 'Not allowed to control this extension'));
           return;
@@ -559,6 +570,7 @@ export async function handleClientMessage(websocket: WebSocket, message: unknown
         const destination = String(scope.extension || '').trim();
         const owner = source ? transferSourceOwner(scope, monitor, source, pyStr(get(m, 'ext', '') ?? '')) : null;
         const redirect = await transferTarget(monitor, get(m, 'context'), get(m, 'priority'));
+        if (source) auditLive(scope, 'take_over', owner ?? source, !!owner, { source });
         if (!source) {
           await send(actionResult('take_over', false, 'Source required'));
         } else if (!destination) {
@@ -603,7 +615,9 @@ async function handleQueueAction(action: string, m: Record<string, unknown>, sco
   // A bare extension gets the device's real driver (SIP on a chan_sip Issabel extension).
   const iface = raw && !raw.includes('/') ? monitor.deviceInterface(raw) : normalizeInterface(raw);
   if (!queue || !iface) return;
-  if (!scopeCanControlQueueMember(scope, queue, iface)) {
+  const mayManage = scopeCanControlQueueMember(scope, queue, iface);
+  auditLive(scope, action, extFromInterface(iface) || iface, mayManage, { queue, interface: iface });
+  if (!mayManage) {
     await send(actionResult(action, false, 'Not allowed to manage this queue'));
     return;
   }
@@ -654,6 +668,7 @@ async function handleAgentAction(action: string, m: Record<string, unknown>, sco
     return;
   }
   if (!scopeCanControlExtension(scope, target)) {
+    auditLive(scope, action, target, false, { status: pyStr(get(m, 'status', '') ?? '') || null });
     await send(actionResult(action, false, 'Not allowed to control this agent'));
     return;
   }

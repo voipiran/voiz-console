@@ -113,6 +113,18 @@ export async function wrapupMaxSecs(): Promise<number> {
   return clampWrapupMaxSecs(await dbm.getSetting(WRAPUP_MAX_SETTING, String(DEFAULT_WRAPUP_MAX_SECS)));
 }
 
+/** Wrap-up on at all: '0' = off, an agent goes straight back to Ready after every call. */
+export const WRAPUP_ENABLED_SETTING = 'WRAPUP_ENABLED';
+
+/**
+ * Is wrap-up on? WRAPUP_MAX_SECS=0 never meant off (it holds the agent until they finish), so
+ * this is its own switch. On unless set to '0'. Read fresh per call: a Settings change needs
+ * no restart.
+ */
+export async function wrapupEnabled(): Promise<boolean> {
+  return String((await dbm.getSetting(WRAPUP_ENABLED_SETTING, '1')) ?? '1').trim() !== '0';
+}
+
 // Daily shift reset: the day boundary. Status timers restart and idle Available extensions
 // sign off; nobody leaves a queue. "HH:MM"; blank turns it off.
 export const SHIFT_RESET_SETTING = 'SHIFT_RESET_TIME';
@@ -230,6 +242,11 @@ function errText(e: unknown): string {
   return e instanceof Error ? e.message : pyStr(e);
 }
 
+/** A Local channel without its half: Local/201@from-queue-0000001a;2 -> Local/201@from-queue-0000001a. */
+function localLegBase(ch: string): string {
+  return ch.replace(/;[12]$/, '');
+}
+
 interface WrapTimer {
   cancel(): void;
 }
@@ -273,6 +290,12 @@ export class AgentStateManager {
   pendingSignOff: Set<string> = new Set();
   /** The break or wrap-up a call interrupted: where to go back at hang-up. */
   resumeAfterCall: Map<string, { state: string; reasonCode: string | null; linkedid: string | null; queue: string | null }> = new Map();
+  /**
+   * Queue calls the agent's phone left while the queue still held its Local leg (a transfer):
+   * ext -> those legs (`Local/<ext>@from-queue-…`, no `;1`/`;2`) and Linkedids. Their
+   * AgentComplete comes when the whole call ends and is not this agent's call ending.
+   */
+  handedOff: Map<string, Array<{ leg: string; linkedid: string }>> = new Map();
   /** Serialises user actions (login/logout/status/DND). */
   lock = new AsyncLock();
   /** Serialises transitions (separate from `lock`: AsyncLock is not reentrant). */
@@ -585,8 +608,61 @@ export class AgentStateManager {
       }
       await this.apply(ext, ON_CALL, { linkedid: call.linkedid, source: 'ami' });
     } else if (st.state === ON_CALL && !call && !st.queue) {
+      // A queue call's segment keeps its queue until AgentComplete, which drops it when it
+      // comes first (see handleAmiEvent); this Hangup then ends the segment.
       await this.afterCall(ext, 'ami');
+    } else if (st.state === ON_CALL && !call && evGet(p, 'Event', '') === 'Hangup') {
+      // The phone left a queue call that goes on: the agent transferred it, and the queue's
+      // Local leg for this agent now carries it to someone else. AgentComplete comes only when
+      // that whole call ends; the agent's part of it ends now.
+      const legs = this.queueLegsUp(ext, st.linkedid);
+      if (!legs.length) return;
+      const list = this.handedOff.get(ext) ?? [];
+      for (const leg of legs) list.push({ leg, linkedid: st.linkedid ?? '' });
+      // Bounded: a leg whose AgentComplete never comes (an AMI reconnect) would otherwise stay.
+      this.handedOff.set(ext, list.slice(-20));
+      await this.queueCallDone(ext, { linkedid: st.linkedid, queue: st.queue });
     }
+  }
+
+  /** This agent's Local legs still up on call `linkedid` (Local/<ext>@…, without `;1`/`;2`). */
+  private queueLegsUp(ext: string, linkedid: string | null): string[] {
+    const chans = linkedid ? this.monitor.linkedid2channels.get(linkedid) : undefined;
+    if (!chans) return [];
+    const legs = new Set<string>();
+    for (const c of chans) {
+      if (c.startsWith('Local/') && extFromInterface(c) === ext) legs.add(localLegBase(c));
+    }
+    return [...legs];
+  }
+
+  /**
+   * The agent's part of a queue call is over and the phone is free (AgentComplete, or the phone
+   * leaving the call by a transfer): a due sign-off, else Ready, or wrap-up when it is on.
+   */
+  private async queueCallDone(ext: string, opts: { linkedid: string | null; queue: string | null }): Promise<void> {
+    if (this.pendingSignOff.delete(ext)) {
+      this.resumeAfterCall.delete(ext);
+      await this.lock.run(() => this.signOff(ext, 'system'));
+      return;
+    }
+    if (!(await wrapupEnabled())) {
+      await this.afterCall(ext, 'ami');
+      return;
+    }
+    await this.enterWrapup(ext, { linkedid: opts.linkedid, queue: opts.queue, source: 'ami' });
+  }
+
+  /** The AgentComplete of a queue leg whose agent already left the call (see handedOff). */
+  private takeHandedOff(ext: string, destChannel: string, linkedid: string): boolean {
+    const list = this.handedOff.get(ext);
+    if (!list) return false;
+    const leg = destChannel ? localLegBase(destChannel) : '';
+    const i = list.findIndex((h) => (leg ? h.leg === leg : !!linkedid && h.linkedid === linkedid));
+    if (i < 0) return false;
+    list.splice(i, 1);
+    if (!list.length) this.handedOff.delete(ext);
+    return true;
   }
 
   /** A non-queue call hung up: back to its break or wrap-up, signed off, or Available. */
@@ -603,7 +679,7 @@ export class AgentStateManager {
       await this.lock.run(() => this.signOff(ext, 'system'));
       return;
     }
-    if (back?.state === WRAP_UP && this.memberPauseReason(ext) === WRAPUP_REASON) {
+    if (back?.state === WRAP_UP && this.memberPauseReason(ext) === WRAPUP_REASON && (await wrapupEnabled())) {
       await this.apply(ext, WRAP_UP, { reasonCode: WRAPUP_REASON, linkedid: back.linkedid, queue: back.queue, source, force: true });
       await this.armWrapTimer(ext);
       return;
@@ -706,35 +782,99 @@ export class AgentStateManager {
       await this.applyDndUnlocked(ext, false, source, { setFlag: true, restore: false });
     }
     const st = this.states.get(ext);
-    const breakReason = st && st.state === NOT_READY ? st.reason_code : null;
     const joined: string[] = [];
-    for (const q of queues) {
-      const existing = this.monitor.memberInterfacesFor(ext, q);
-      if (existing.length) {
-        let ok = true;
-        for (const m of existing) {
-          if (breakReason && !(m.paused && m.pause_reason === breakReason)) {
-            ok = (await this.monitor.queuePause(q, m.interface, { paused: true, reason: breakReason }))[0] && ok;
-          } else if (!breakReason && m.paused) {
-            ok = (await this.monitor.queueUnpause(q, m.interface))[0] && ok;
-          }
-        }
-        if (ok) joined.push(q);
-        continue;
-      }
-      const [ok] = await this.monitor.queueAdd(q, this.interface(ext), {
-        membername: ext,
-        paused: !!breakReason,
-        reason: breakReason,
-      });
-      if (ok) joined.push(q);
-    }
+    for (const q of queues) if (await this.joinQueue(ext, q)) joined.push(q);
     if (!joined.length) return [false, 'Failed to add agent to any queue'];
     this.queueIn.set(ext, joined);
     await dbm.queueLoginOpen(ext, source);
     if (st) st.queues = [...joined];
     this.agentCache.delete(ext);
     return [true, `Logged in to ${joined.length} queue(s)`];
+  }
+
+  /**
+   * Make `ext` a member of `q`: existing members are reused, never duplicated. On a break it
+   * joins (or stays) paused with the break's reason. False when the PBX refused.
+   */
+  private async joinQueue(ext: string, q: string): Promise<boolean> {
+    const st = this.states.get(ext);
+    const breakReason = st && st.state === NOT_READY ? st.reason_code : null;
+    const existing = this.monitor.memberInterfacesFor(ext, q);
+    if (existing.length) {
+      let ok = true;
+      for (const m of existing) {
+        if (breakReason && !(m.paused && m.pause_reason === breakReason)) {
+          ok = (await this.monitor.queuePause(q, m.interface, { paused: true, reason: breakReason }))[0] && ok;
+        } else if (!breakReason && m.paused) {
+          ok = (await this.monitor.queueUnpause(q, m.interface))[0] && ok;
+        }
+      }
+      return ok;
+    }
+    const [ok] = await this.monitor.queueAdd(q, this.interface(ext), {
+      membername: ext,
+      paused: !!breakReason,
+      reason: breakReason,
+    });
+    return ok;
+  }
+
+  /** Forget the cached "is an agent" answers, so a group change shows at once. */
+  refreshAgents(exts: Iterable<string>): void {
+    for (const e of exts) this.agentCache.delete(String(e).trim());
+  }
+
+  /**
+   * A group's agents or queues changed: an agent logged in to queues follows it at once,
+   * joining the queues they gained and leaving the ones they lost (none left = logged out).
+   * An agent not logged in stays out; one on DND gets the new list restored when DND ends.
+   * Fixed (static) members are the queue's own config and are never touched.
+   */
+  async syncAssignedQueues(exts: Iterable<string>): Promise<void> {
+    for (const raw of new Set(exts)) {
+      const ext = String(raw).trim();
+      if (!ext) continue;
+      try {
+        await this.lock.run(() => this.syncAssignedUnlocked(ext));
+      } catch (e) {
+        log.warning('sync assigned queues %s: %s', ext, errText(e));
+      }
+    }
+  }
+
+  private async syncAssignedUnlocked(ext: string): Promise<void> {
+    const assigned = await dbm.getAgentLoginQueuesOrNull(ext);
+    if (assigned === null) return; // unread: leave the agent where they are
+    if (this.dndRestore.has(ext)) {
+      if (assigned.length) {
+        this.dndRestore.set(ext, [...assigned]);
+        await this.monitor.dbPut(DND_RESTORE_FAMILY, ext, assigned.join(','));
+      } else {
+        this.dndRestore.delete(ext);
+        await this.monitor.dbDel(DND_RESTORE_FAMILY, ext);
+      }
+      return;
+    }
+    const dynamic = this.monitor.memberInterfacesFor(ext).filter((m) => m.dynamic);
+    // Logged in = a session or a dynamic member; a fixed member alone is not a login.
+    if (!this.queueIn.has(ext) && !dynamic.length) return;
+    if (!assigned.length) {
+      await this.queueLogoutUnlocked(ext, 'group');
+      return;
+    }
+    const want = new Set(assigned);
+    for (const m of dynamic) {
+      if (!want.has(m.queue)) await this.monitor.queueRemove(m.queue, m.interface);
+    }
+    const now: string[] = [];
+    for (const q of assigned) if (await this.joinQueue(ext, q)) now.push(q);
+    if (!now.length) {
+      this.endQueueSession(ext);
+      return;
+    }
+    this.queueIn.set(ext, now);
+    const st = this.states.get(ext);
+    if (st) st.queues = [...now];
   }
 
   /** Leave every queue (live members, any form). Availability is unchanged. */
@@ -967,12 +1107,34 @@ export class AgentStateManager {
       }
 
       if (ev === 'AgentComplete') {
-        if (!this.states.has(ext)) return;
-        // The shift boundary passed during this call: the sign-off lands now, no wrap-up.
-        if (this.pendingSignOff.delete(ext)) {
+        // The call the agent transferred has ended: their part already did, at the transfer.
+        if (this.takeHandedOff(ext, evGet(p, 'DestChannel', ''), linkedid)) return;
+        const cur = this.states.get(ext);
+        if (!cur) return;
+        // AgentComplete comes before the agent's phone leg has hung up (the queue's Local leg
+        // goes first, whoever hung up), so the device still reads as on this call. The ACD call
+        // is over all the same: drop its queue mark, and that Hangup ends the On Call segment
+        // (afterCall) as it ends any other call. Kept, the Hangup waited for an AgentComplete
+        // already gone, and the agent read On Call until their next call.
+        const phoneUp = !!this.deviceCall(ext);
+        if (phoneUp && cur.state === ON_CALL) cur.queue = null;
+        // The shift boundary passed during this call: the sign-off lands now, no wrap-up; with
+        // the phone still up, at its hang-up (afterCall).
+        if (this.pendingSignOff.has(ext)) {
           this.resumeAfterCall.delete(ext);
-          if (!this.deviceCall(ext)) await this.lock.run(() => this.signOff(ext, 'system'));
-          else await this.applyAvailable(ext, 'system');
+          if (!phoneUp) {
+            this.pendingSignOff.delete(ext);
+            await this.lock.run(() => this.signOff(ext, 'system'));
+          } else if (cur.state !== ON_CALL) {
+            this.pendingSignOff.delete(ext);
+            await this.applyAvailable(ext, 'system');
+          }
+          return;
+        }
+        // Wrap-up switched off: Ready the moment the queue call ends (or at the phone's hang-up).
+        if (!(await wrapupEnabled())) {
+          if (!phoneUp) await this.afterCall(ext, 'ami');
+          else await this.applyAvailable(ext, 'ami');
           return;
         }
         await this.enterWrapup(ext, { linkedid, queue, source: 'ami' });
@@ -1056,6 +1218,17 @@ export class AgentStateManager {
 
   private anyMemberPaused(ext: string): boolean {
     return this.monitor.memberInterfacesFor(ext).some((m) => m.paused);
+  }
+
+  /** Wrap-up was switched off: end every wrap-up in progress, as if each agent finished it. */
+  async finishAllWrapups(source = 'settings'): Promise<number> {
+    let ended = 0;
+    for (const [ext, st] of [...this.states]) {
+      if (st.state !== WRAP_UP) continue;
+      const [ok] = await this.finishWrapup(ext, source);
+      if (ok) ended += 1;
+    }
+    return ended;
   }
 
   /** After-call work: pause every member with __WRAPUP and arm the auto-release timer. */

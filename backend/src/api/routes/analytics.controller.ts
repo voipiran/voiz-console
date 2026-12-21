@@ -22,6 +22,7 @@ import { analyticsScope } from '../../core/scope';
 import * as dbm from '../../db/db-manager';
 import type { Row } from '../../db/pool';
 import * as analyticsModule from '../../services/analytics';
+import { displayName } from '../../services/branding';
 import { HttpError } from '../http-error';
 import { csvResponse, spreadsheetSafe, StreamResponse } from '../respond';
 import { Auth, Get, Post, principal } from '../routing';
@@ -119,6 +120,7 @@ function xlsxCell(val: unknown): ExcelJS.CellValue {
 
 async function xlsxBuffer(sheetTitle: string, rows: unknown[][]): Promise<Buffer> {
   const wb = new ExcelJS.Workbook();
+  wb.creator = await displayName(); // the file's Author: the brand name, else OpDesk
   const ws = wb.addWorksheet(sheetTitle);
   // openpyxl's ws.append([]) still advances a row; addRow([]) does the same here.
   for (const r of rows) ws.addRow(r.map(xlsxCell));
@@ -159,13 +161,18 @@ export function settingInt(field: string, value: unknown, range: readonly [numbe
 // ---------------------------------------------------------------------------
 
 /** The reports GET /api/analytics/export/{report} serves, each the JSON route of that name. */
-export const EXPORT_REPORTS = ['overview', 'queues', 'agents', 'heatmap', 'trend'] as const;
+export const EXPORT_REPORTS = ['overview', 'queues', 'agents', 'heatmap', 'trend', 'extensions'] as const;
 export type ExportReport = (typeof EXPORT_REPORTS)[number];
 
 const SHEET_TITLES: Record<ExportReport, string> = {
   overview: 'Overview', queues: 'Queue Performance', agents: 'Agent Performance', heatmap: 'Heatmap', trend: 'Trend',
+  extensions: 'Extensions',
 };
 
+const EXTENSION_COLUMNS = [
+  'extension', 'name', 'total_calls', 'inbound_calls', 'inbound_answered', 'missed_calls',
+  'outbound_calls', 'outbound_answered', 'internal_calls', 'talk_secs', 'aht_secs',
+];
 const QUEUE_COLUMNS = [
   'queue_extension', 'queue_name', 'total_calls', 'answered_calls', 'abandoned_calls',
   'sla_pct', 'aht_secs', 'avg_wait_secs', 'peak_hour', 'answer_rate', 'talk_secs', 'missed_calls',
@@ -242,6 +249,8 @@ export function reportTable(report: ExportReport, data: Row, dateTo: string | nu
       }
       return rows;
     }
+    case 'extensions':
+      return [EXTENSION_COLUMNS, ...((data.extensions ?? []) as Row[]).map((x) => EXTENSION_COLUMNS.map((c) => x[c] ?? null))];
     case 'trend':
       return [TREND_COLUMNS, ...((data.trend ?? []) as Row[]).map((d) => TREND_COLUMNS.map((c) => d[c] ?? null))];
   }
@@ -275,6 +284,19 @@ export class AnalyticsController {
       // The threshold the short-abandon rate was counted against, for its explanation.
       short_abandon_secs: get(fcrCfg, 'short_abandon_secs', analyticsModule.FCR_DEFAULTS.short_abandon_secs),
     };
+  }
+
+  private async extensions(req: Request): Promise<Row> {
+    const [dateFrom, dateTo] = dateRange(req);
+    const [, allowedAgents] = analyticsScope(principal(req));
+    return { extensions: await analyticsModule.computeExtensionReport(dateFrom, dateTo, allowedAgents) };
+  }
+
+  /** Every PBX extension in scope with its calls over the period (Analytics -> Extensions). */
+  @Get('/api/analytics/extensions')
+  @Auth({ scope: 'analytics:read' })
+  async analyticsExtensions(@Req() req: Request) {
+    return guarded('analytics extensions', () => this.extensions(req));
   }
 
   private async agents(req: Request): Promise<Row> {
@@ -325,11 +347,58 @@ export class AnalyticsController {
     return guarded('analytics queue performance', () => this.queues(req));
   }
 
+  /** Calls by result and who ended the answered ones (Overview: Call results, Who ended the call). */
+  @Get('/api/analytics/call-mix')
+  @Auth({ scope: 'analytics:read' })
+  async analyticsCallMix(@Req() req: Request) {
+    const [dateFrom, dateTo] = dateRange(req);
+    return guarded('analytics call mix', async () => {
+      const [allowedQueues, allowedAgents] = analyticsScope(principal(req));
+      return analyticsModule.computeCallMix(dateFrom, dateTo, allowedQueues, allowedAgents);
+    });
+  }
+
   /** Per-agent KPI table with 7-day trend. Roles: admin, supervisor. */
   @Get('/api/analytics/agent-performance')
   @Auth({ scope: 'analytics:read' })
   async analyticsAgentPerformance(@Req() req: Request) {
     return guarded('analytics agent performance', () => this.agents(req));
+  }
+
+  /**
+   * My Performance: the signed-in user's own figures for the period (the Agent Performance
+   * row of their extension), for any role with an extension -- agents included, who have no
+   * team analytics. Only ever their own extension: the scope is the token, not a parameter.
+   */
+  @Get('/api/analytics/my-performance')
+  @Auth('user')
+  async analyticsMyPerformance(@Req() req: Request) {
+    const ext = ownExtension(req);
+    const [dateFrom, dateTo] = dateRange(req);
+    return guarded('analytics my performance', async () => {
+      const rows = await analyticsModule.computeAgentPerformance(dateFrom, dateTo, { allowedAgents: [ext] });
+      return { extension: ext, row: rows.find((r) => String(r.agent_extension) === ext) ?? null };
+    });
+  }
+
+  /** My Performance's call list: /api/analytics/agent-calls for the user's own extension. */
+  @Get('/api/analytics/my-calls')
+  @Auth('user')
+  async analyticsMyCalls(@Req() req: Request) {
+    const ext = ownExtension(req);
+    const q = req.query as QueryParams;
+    const direction = qStr(q, 'direction', null);
+    if (direction && !(analyticsModule.AGENT_CALL_DIRECTIONS as readonly string[]).includes(direction.toUpperCase())) {
+      throw new HttpError(400, 'Unknown direction');
+    }
+    const [dateFrom, dateTo] = dateRange(req);
+    return guarded('analytics my calls', () => analyticsModule.computeAgentCalls(ext, dateFrom, dateTo, {
+      direction,
+      status: qStr(q, 'status', null),
+      page: Math.max(1, qInt(q, 'page', 1)),
+      pageSize: Math.min(200, Math.max(1, qInt(q, 'page_size', 50))),
+      own: true,
+    }));
   }
 
   /**
@@ -526,12 +595,14 @@ export class AnalyticsController {
         agentExt: agent,
         direction,
         dispositionFilter: disposition,
+        appFilter: qStr(q, 'app', null),
         page: Math.max(1, page),
         pageSize: Math.min(200, Math.max(1, pageSize)),
         allowedQueues,
         allowedAgents,
         slaThresholds: thresholds,
         facets,
+        ...drilldownExtras(q),
       });
     });
   }
@@ -559,11 +630,13 @@ export class AnalyticsController {
         agentExt: agent,
         direction,
         dispositionFilter: disposition,
+        appFilter: qStr(q, 'app', null),
         page: 1,
         pageSize: DRILLDOWN_EXPORT_CAP,
         allowedQueues,
         allowedAgents,
         slaThresholds: thresholds,
+        ...drilldownExtras(q),
       });
       const calls = get(result, 'calls', []) as Row[];
       const total = Number(get(result, 'total', calls.length)) || calls.length;
@@ -640,7 +713,15 @@ export class AnalyticsController {
       fcr_window_days: get(fcr, 'window_days', defaults.window_days),
       short_abandon_secs: get(fcr, 'short_abandon_secs', defaults.short_abandon_secs),
       callback_window_hours: get(fcr, 'callback_window_hours', defaults.callback_window_hours),
+      count_internal_calls: await analyticsModule.countInternalCalls(),
     }));
+  }
+
+  /** What every analytics screen needs to know about how figures are counted (any signed-in user). */
+  @Get('/api/analytics/display-settings')
+  @Auth('user')
+  async getDisplaySettings() {
+    return { count_internal_calls: await analyticsModule.countInternalCalls() };
   }
 
   /**
@@ -675,6 +756,11 @@ export class AnalyticsController {
     const fcrIn = fcrFields.some((f) => f in body);
     const fcrVals = Object.fromEntries(fcrFields.filter((f) => f in body).map((f) => [f, settingInt(f, body[f], R[f])]));
 
+    let countInternal: boolean | null = null;
+    if ('count_internal_calls' in body) {
+      if (typeof body.count_internal_calls !== 'boolean') throw new HttpError(400, 'count_internal_calls must be true or false');
+      countInternal = body.count_internal_calls;
+    }
     return guarded('analytics settings save', async () => {
       const failed = (what: string) => {
         log.error('analytics settings save: %s was not saved', what);
@@ -695,7 +781,39 @@ export class AnalyticsController {
         );
         if (!ok) throw failed('fcr settings');
       }
+      if (countInternal !== null
+        && !(await dbm.setSetting(analyticsModule.COUNT_INTERNAL_SETTING, countInternal ? '1' : '0'))) {
+        throw failed('count_internal_calls');
+      }
       return { ok: true };
     });
   }
 }
+
+/** The drilldown's report slices: number, did, hour, dow (0 = Monday), tod_from / tod_to. */
+function drilldownExtras(q: QueryParams): Partial<analyticsModule.DrilldownOptions> {
+  const int = (k: string, max: number) => {
+    const s = qStr(q, k, null);
+    if (s === null || s === '') return null;
+    const n = Number(s);
+    if (!Number.isInteger(n) || n < 0 || n > max) throw new HttpError(400, `${k} must be 0 to ${max}`);
+    return n;
+  };
+  const tod = (k: string) => {
+    const s = qStr(q, k, null);
+    if (s && !/^\d{1,2}:\d{2}$/.test(s)) throw new HttpError(400, `${k} must be HH:MM`);
+    return s;
+  };
+  return {
+    numberFilter: qStr(q, 'number', null), didFilter: qStr(q, 'did', null),
+    hourFilter: int('hour', 23), dowFilter: int('dow', 6), todFrom: tod('tod_from'), todTo: tod('tod_to'),
+  };
+}
+
+/** The signed-in user's own extension, or a 400 when the account has none. */
+function ownExtension(req: Request): string {
+  const ext = String(principal(req).extension ?? '').trim();
+  if (!/^\d+$/.test(ext)) throw new HttpError(400, 'Your account has no extension');
+  return ext;
+}
+

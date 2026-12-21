@@ -2,15 +2,16 @@ import i18n from 'i18next';
 import { initReactI18next } from 'react-i18next';
 
 import en from './locales/en/translation.json';
+import ar from './locales/ar/translation.json';
+import es from './locales/es/translation.json';
+import pt from './locales/pt/translation.json';
+import uk from './locales/uk/translation.json';
 import fa from './locales/fa/translation.json';
+import { cachedBranding, displayName } from '../lib/branding';
 
-const SUPPORTED_LANGUAGES = ['en', 'fa'] as const;
-
+const SUPPORTED_LANGUAGES = ['en', 'ar', 'es', 'pt', 'uk', 'fa'] as const;
 const storedLang = localStorage.getItem('opdesk-lang');
-
-const savedLang = SUPPORTED_LANGUAGES.includes(
-  storedLang as (typeof SUPPORTED_LANGUAGES)[number]
-)
+const savedLang = SUPPORTED_LANGUAGES.includes(storedLang as (typeof SUPPORTED_LANGUAGES)[number])
   ? storedLang!
   : 'fa';
 
@@ -19,52 +20,32 @@ i18n
   .init({
     resources: {
       en: { translation: en },
+      ar: { translation: ar },
+      es: { translation: es },
+      pt: { translation: pt },
+      uk: { translation: uk },
       fa: { translation: fa },
     },
     lng: savedLang,
-    fallbackLng: 'fa',
+    fallbackLng: 'en',
     interpolation: {
       escapeValue: false,
+      // {{brand}} in any string is the product name (Settings -> Branding);
+      // BrandingProvider keeps it current.
+      defaultVariables: { brand: displayName(cachedBranding()) },
     },
   });
 
-/**
- * Persist language choice and update document direction.
- *
- * VOIPIRAN:
- * Persian interface must use RTL direction.
- */
+/** Persist language choice and update document direction */
 export function setLanguage(lang: string) {
-  // VOIPIRAN:
-  // Only Persian and English are supported.
-  if (
-    !SUPPORTED_LANGUAGES.includes(
-      lang as (typeof SUPPORTED_LANGUAGES)[number]
-    )
-  ) {
-    lang = 'fa';
-  }
-
   i18n.changeLanguage(lang);
-
   localStorage.setItem('opdesk-lang', lang);
-
   document.documentElement.lang = lang;
-
-  // VOIPIRAN:
-  // Persian = RTL
-  // English = LTR
-  document.documentElement.dir = lang === 'fa' ? 'rtl' : 'ltr';
+  document.documentElement.dir = (lang === 'ar' || lang === 'fa') ? 'rtl' : 'ltr';
 }
 
-/**
- * Apply language and direction on initial page load.
- *
- * VOIPIRAN: Persian is the default ContactCenter language.
- */
+// Apply direction on load
 document.documentElement.lang = savedLang;
-
-// VOIPIRAN: Persian is RTL, English is LTR.
-document.documentElement.dir = savedLang === 'fa' ? 'rtl' : 'ltr';
+document.documentElement.dir = (savedLang === 'ar' || savedLang === 'fa') ? 'rtl' : 'ltr';
 
 export default i18n;

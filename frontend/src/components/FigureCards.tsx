@@ -1,6 +1,6 @@
 import type React from 'react';
 import { useTranslation } from 'react-i18next';
-import { CalendarDays, Minus, Radio, TrendingDown, TrendingUp } from 'lucide-react';
+import { ArrowUpRight, CalendarDays, Minus, Radio, TrendingDown, TrendingUp } from 'lucide-react';
 import { Tooltip } from './ui';
 import type { kpiTip, RateVerdict } from './analyticsUtils';
 import '../styles/direction-cards.css';
@@ -22,17 +22,44 @@ export const VERDICT_TONE: Record<RateVerdict, Tone> = { good: 'success', warn: 
 
 /** Tooltip props: the sentence, its optional formula line, and the icon's name. */
 export type Tip = Partial<ReturnType<typeof kpiTip>> & { content: string };
-export interface Part { label: string; n: number }
-export interface Metric { key: string; label: string; value: string; tone?: Tone; tip?: Tip }
+/** `onClick`: opens the calls behind the figure (the drilldown); the figure becomes a button. */
+export interface Part { label: string; n: number; onClick?: () => void }
+export interface Metric { key: string; label: string; value: string; tone?: Tone; tip?: Tip; onClick?: () => void }
 
 /** The sub-counts under a figure: "Queue 2 · Direct 1". */
 function Parts({ parts }: { parts: Part[] }) {
+  const { t } = useTranslation();
   if (parts.length === 0) return null;
   return (
     <div className="dcard-parts">
-      {parts.map((p) => <span key={p.label}>{p.label} <b>{p.n.toLocaleString()}</b></span>)}
+      {parts.map((p) => p.onClick ? (
+        <button key={p.label} type="button" className="dcard-part-link" onClick={p.onClick}
+                title={t('analytics.explore.show', 'Show these calls')}>
+          {p.label} <b>{p.n.toLocaleString()}</b>
+        </button>
+      ) : <span key={p.label}>{p.label} <b>{p.n.toLocaleString()}</b></span>)}
     </div>
   );
+}
+
+/** The small "open the calls" button in a clickable card's corner: the keyboard's way in. */
+function OpenCalls({ label, onClick }: { label: string; onClick: () => void }) {
+  const { t } = useTranslation();
+  return (
+    <button type="button" className="dcard-open" onClick={onClick}
+            aria-label={t('analytics.explore.openNamed', { name: label, defaultValue: 'Show the {{name}} calls' })}
+            title={t('analytics.explore.show', 'Show these calls')}>
+      <ArrowUpRight size={14} />
+    </button>
+  );
+}
+
+/** A click anywhere on a card opens its calls, except on the card's own controls. */
+function tileClick(open?: () => void) {
+  return open ? (e: React.MouseEvent<HTMLElement>) => {
+    if ((e.target as HTMLElement).closest('button, a, [tabindex], input, select')) return;
+    open();
+  } : undefined;
 }
 
 /**
@@ -67,16 +94,21 @@ export interface StatCardProps {
   tone?: Tone;
   /** Colours only the icon tile, e.g. to match a chart series the card stands for. */
   iconTone?: Tone | 'muted';
+  /** Opens the calls behind the figure (Analytics drilldown). The figure becomes a button. */
+  onClick?: () => void;
+  /** Names that button for assistive tech: "Show these calls". */
+  clickLabel?: string;
 }
 
 /** One headline figure, as a dcard: icon and title, the figure, then its sub-line. */
-export function StatCard({ icon, label, value, tip, desc, delta, good, tone = '', iconTone = '' }: StatCardProps) {
+export function StatCard({ icon, label, value, tip, desc, delta, good, tone = '', iconTone = '', onClick }: StatCardProps) {
   return (
-    <section className={`dcard dcard--stat${tone ? ` ${tone}` : ''}`} aria-label={label}>
+    <section className={`dcard dcard--stat${tone ? ` ${tone}` : ''}${onClick ? ' dcard--link' : ''}`} aria-label={label} onClick={tileClick(onClick)}>
       <header className="dcard-head">
         <span className={`dcard-icon${iconTone ? ` ${iconTone}` : ''}`}>{icon}</span>
         <h3 className="dcard-title">{label}</h3>
         {tip && <Tooltip {...tip} label={label} />}
+        {onClick && <OpenCalls label={label} onClick={onClick} />}
       </header>
       <div className="dcard-stat-value">{value}</div>
       {delta !== null && delta !== undefined && <Delta delta={delta} good={good} />}
@@ -104,6 +136,9 @@ export interface FigureCardProps {
   metrics: Metric[];
   /** A text flag beside the title, e.g. "Below SLA target". */
   badge?: React.ReactNode;
+  /** Opens the calls behind the period figure (Analytics drilldown). */
+  onPeriodClick?: () => void;
+  periodClickLabel?: string;
 }
 
 /**
@@ -112,6 +147,7 @@ export interface FigureCardProps {
  */
 export function FigureCard({
   icon, title, tip, live, liveParts = [], periodLabel, period, periodDelta, periodParts = [], metrics, badge,
+  onPeriodClick, periodClickLabel,
 }: FigureCardProps) {
   const { t } = useTranslation();
   return (
@@ -139,7 +175,15 @@ export function FigureCard({
       <div className="dcard-block">
         <div className="dcard-line">
           <span className="dcard-kicker"><CalendarDays size={12} />{periodLabel}</span>
-          <span className="dcard-value">{period === null ? '—' : period.toLocaleString()}</span>
+          {onPeriodClick && period !== null ? (
+            <button type="button" className="dcard-value dcard-link" onClick={onPeriodClick}
+                    title={periodClickLabel} aria-label={periodClickLabel ? `${title}: ${period.toLocaleString()}. ${periodClickLabel}` : undefined}>
+              {period.toLocaleString()}
+              <ArrowUpRight size={16} className="dcard-link-icon" aria-hidden />
+            </button>
+          ) : (
+            <span className="dcard-value">{period === null ? '—' : period.toLocaleString()}</span>
+          )}
         </div>
         {period !== null && periodDelta !== undefined && periodDelta !== null && <Delta delta={periodDelta} />}
         {period !== null && <Parts parts={periodParts} />}
@@ -148,9 +192,17 @@ export function FigureCard({
       {period !== null && metrics.length > 0 && (
         <dl className="dcard-metrics">
           {metrics.map((m) => (
-            <div key={m.key} className={`dcard-metric${m.tone ? ` ${m.tone}` : ''}`}>
+            <div key={m.key} className={`dcard-metric${m.tone ? ` ${m.tone}` : ''}${m.onClick ? ' dcard-metric--link' : ''}`}
+                 onClick={tileClick(m.onClick)}>
               <dt>{m.label}{m.tip && <Tooltip {...m.tip} label={m.label} />}</dt>
-              <dd>{m.value}</dd>
+              <dd>
+                {m.onClick ? (
+                  <button type="button" className="dcard-link" onClick={m.onClick}
+                          aria-label={`${m.label}: ${m.value}. ${t('analytics.explore.show', 'Show these calls')}`}>
+                    {m.value}
+                  </button>
+                ) : m.value}
+              </dd>
             </div>
           ))}
         </dl>

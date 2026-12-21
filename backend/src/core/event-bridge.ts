@@ -16,7 +16,7 @@
 
 import type { WebSocket } from 'ws';
 import * as dbm from '../db/db-manager';
-import { DIALPLAN_CTX, formatDuration, type AMIExtensionsMonitor, type CallInfo } from '../services/ami';
+import { DIALPLAN_CTX, extFromInterface, formatDuration, type AMIExtensionsMonitor, type CallInfo } from '../services/ami';
 import { getSlaDefaultSecs, getSlaThresholds, slaThresholdFor, type SlaThresholds } from '../services/analytics';
 import { getLogger } from './logger';
 import { nowIso, truthy } from './py';
@@ -25,6 +25,7 @@ import {
   historyExtensions as scopeHistoryExtensions,
   liveExtensions as scopeLiveExtensions,
   liveQueues as scopeLiveQueues,
+  filterLiveState,
   type ScopeLike,
 } from './scope';
 
@@ -46,6 +47,7 @@ export interface LiveScope {
   allowed_queue_names?: string[] | null;
   live_agent_extensions?: string[] | null;
   live_queue_names?: string[] | null;
+  presence_only?: boolean;
   [key: string]: unknown;
 }
 
@@ -164,10 +166,13 @@ export class AMIEventBridge {
       const scope = manager.getScope(ws) as LiveScope;
       const allowExt = liveExtensions(scope);
       const allowQueues = liveQueues(scope);
-      const key = JSON.stringify([allowExt, allowQueues]);
+      // An agent's colleagues are presence only, so their state differs per own extension.
+      const presence = scope.presence_only ? strip(scope.extension) : null;
+      const key = JSON.stringify([allowExt, allowQueues, presence]);
       let state = cache.get(key);
       if (!state) {
         state = this.buildState(allowExt, allowQueues);
+        if (presence !== null) state = filterLiveState(scope as ScopeLike, state);
         cache.set(key, state);
       }
       await manager.sendPersonal(ws, { type: 'state_update', data: state, timestamp });
@@ -222,7 +227,7 @@ export class AMIEventBridge {
     for (const ext of monitor.monitored) {
       if (extSet !== null && !extSet.has(ext)) continue;
       const extData = monitor.extensions.get(ext) || {};
-      const callInfo = monitor.activeCalls.get(ext) || {};
+      const callInfo = monitor.displayCall(ext) || {};
       const statusCode = Object.prototype.hasOwnProperty.call(extData, 'Status') ? extData['Status'] : '-1';
       // A call entry outranks the device hint only when it describes a live channel:
       // crossRef creates a bare placeholder the moment someone dials this extension, and
@@ -230,7 +235,10 @@ export class AMIEventBridge {
       // phone) that placeholder would pin the card on "In Call" while the hint says Idle.
       // An `ended` entry (its channel is gone; kept for the call's final-hangup push, as a
       // ring-all leg the ACD cancelled is) leaves the card to the hint as well.
-      const callLive = truthy(callInfo['channel']) && !truthy(callInfo['ended']);
+      // A Down channel (just created, or tearing down) is not a call yet: Active Calls skips
+      // it too, so the card and the row agree.
+      const callLive = truthy(callInfo['channel']) && !truthy(callInfo['ended'])
+        && strip(callInfo['state']).toLowerCase() !== 'down';
       const callState = callLive ? strip(callInfo['state']) : '';
       let status: string;
       if (callLive) {
@@ -239,7 +247,12 @@ export class AMIEventBridge {
         else if (callState === 'Ring') status = 'dialing';
         else status = 'in_call';
       } else if (statusCode === '0') status = 'idle';
-      else if (statusCode === '1' || statusCode === '2') status = 'in_call';
+      // Busy with no live call is not a call: the hint ORs the phone with Custom:DND<ext>,
+      // which *78 sets BUSY (and OpDesk turning DND off left BUSY), so an idle phone read
+      // "In Call" with nothing in Active Calls. A PJSIP phone on a call reads InUse (1), and
+      // its channel is in active_calls anyway.
+      else if (statusCode === '1') status = 'in_call';
+      else if (statusCode === '2') status = 'idle';
       else if (statusCode === '8') status = 'ringing';
       else if (statusCode === '4' || statusCode === '-1') status = 'unavailable';
       else if (statusCode === '16' || statusCode === '32') status = 'on_hold';
@@ -272,32 +285,54 @@ export class AMIEventBridge {
 
     // Active calls, caller perspective only.
     const activeCalls: Record<string, unknown> = {};
-    const callees = new Set<string>();
-    for (const [ext, info] of monitor.activeCalls) {
-      const caller = info['caller'] || '';
-      if (caller && caller !== ext && isDigit(caller) && caller.length <= 5) callees.add(ext);
-    }
-    for (const [ext, info] of monitor.activeCalls) {
+    // What each extension shows: a call ringing in on top of an answered one leaves that one.
+    const shown = [...monitor.activeCalls.keys()].map((ext) => [ext, monitor.displayCall(ext)!] as const);
+    // Pass 1: every entry this viewer may see as a row.
+    const candidates = new Map<string, CallInfo>();
+    for (const [ext, info] of shown) {
       if (extSet !== null && !extSet.has(ext)) continue;
       if (!truthy(info['channel']) || !isDigit(ext) || DIALPLAN_CTX.has(ext)) continue;
-      // A key that is an outside number (a waiting queue caller) is bookkeeping, not a row.
-      if (!monitor.monitored.has(ext) && !(ext.length >= 3 && ext.length <= 5)) continue;
-      if (callees.has(ext)) continue;
+      // Rows are for this PBX's extensions. A key that is an outside number (a waiting queue
+      // caller), a DID or a trunk is bookkeeping, whatever its length. Before the extension
+      // list is loaded, fall back to the 3-5 digit rule.
+      if (monitor.monitored.size ? !monitor.monitored.has(ext) : !(ext.length >= 3 && ext.length <= 5)) continue;
       const state = strip(info['state']);
       if (state && state.toLowerCase() === 'down') continue;
       if (truthy(info['ended'])) continue;
+      candidates.set(ext, info);
+    }
+    // Pass 2: an internal call shows once, from the caller's row, but only when that row is
+    // in this view; a supervisor whose group has the callee and not the caller sees the
+    // callee's row. Two entries naming each other (seen after transfers) both stay.
+    for (const [ext, info] of candidates) {
+      const caller = String(info['caller'] || '');
+      const callerRow = caller && caller !== ext ? candidates.get(caller) : undefined;
+      if (callerRow && String(callerRow['caller'] || '') !== ext) continue;
       activeCalls[ext] = this.formatCallInfo(ext, info);
     }
 
-    const queues: Record<string, { extension: string; name: string; members: unknown; calls_waiting: number; sla_secs: number }> = {};
+    // A queue's members, for a scoped viewer, are only the agents of their own team: another
+    // group's agent who also serves the queue is not theirs to see.
+    const memberVisible = (iface: string) => extSet === null || extSet.has(extFromInterface(iface));
+    // The longest a caller has been waiting in each queue (seconds), for the summary every
+    // viewer gets -- an agent sees this, never the waiting callers themselves.
+    const longestWait = new Map<string, number>();
+    for (const entry of monitor.queueEntries.values()) {
+      const t = entry.entry_time instanceof Date ? entry.entry_time : entry.entry_time ? new Date(String(entry.entry_time)) : null;
+      const w = t && !Number.isNaN(t.getTime()) ? Math.max(0, (Date.now() - t.getTime()) / 1000) : 0;
+      const q = entry.queue || '';
+      if (w > (longestWait.get(q) ?? 0)) longestWait.set(q, w);
+    }
+    const queues: Record<string, { extension: string; name: string; members: unknown; calls_waiting: number; longest_wait_secs: number; sla_secs: number }> = {};
     for (const [queueExt, queueInfo] of monitor.queues) {
       if ((queueExt || '').trim().toLowerCase() === DEFAULT_QUEUE_HIDDEN) continue;
       if (queueSet !== null && !queueSet.has(queueExt)) continue;
       queues[queueExt] = {
         extension: queueExt,
         name: this.queueNames[queueExt] || queueExt,
-        members: queueInfo.members || {},
+        members: Object.fromEntries(Object.entries(queueInfo.members || {}).filter(([iface]) => memberVisible(iface))),
         calls_waiting: queueInfo.calls_waiting || 0,
+        longest_wait_secs: Math.round(longestWait.get(queueExt) ?? 0),
         sla_secs: slaThresholdFor(queueExt, this.slaThresholds, this.slaDefaultSecs),
       };
     }
@@ -307,6 +342,7 @@ export class AMIEventBridge {
       const q = m.queue || '';
       if (q.trim().toLowerCase() === DEFAULT_QUEUE_HIDDEN) continue;
       if (queueSet !== null && !queueSet.has(q)) continue;
+      if (!memberVisible(m.interface || '')) continue;
       queueMembers[memberKey] = {
         queue: q,
         interface: m.interface || '',

@@ -1,16 +1,10 @@
 .git
 .github
-!.github/
-.github/*
-!.github/workflows/
-.github/workflows/*
-!.github/workflows/prepare-el8-offline-bundle.yml
 .vscode
 
 # Node: dependencies and build output
 node_modules
-frontend/node_modules
-# frontend/dist is committed on purpose: servers install the pre-built bundle (no npm build in production)
+frontend/dist
 frontend/dist.prev
 backend/dist
 backend/dist.prev

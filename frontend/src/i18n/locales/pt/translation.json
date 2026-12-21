@@ -9,7 +9,8 @@
     "ar": "Árabe",
     "es": "Espanhol",
     "pt": "Português",
-    "uk": "Ucraniano"
+    "uk": "Ucraniano",
+    "fa": "Persa"
   },
   "nav": {
     "extensions": "Ramais",
@@ -35,7 +36,8 @@
       "work": "Trabalho"
     },
     "main": "Navegação principal",
-    "teams": "Equipes"
+    "teams": "Equipes",
+    "myPerformance": "Meu desempenho"
   },
   "header": {
     "softphoneRegistered": "Softphone (registrado)",
@@ -113,7 +115,14 @@
     "noMatches": "Nenhum ramal corresponde a estes filtros.",
     "noMatchesTitle": "Nenhum ramal correspondente",
     "search": "Pesquisar ramais",
-    "searchPlaceholder": "Pesquisar por número ou nome"
+    "searchPlaceholder": "Pesquisar por número ou nome",
+    "today": {
+      "label": "Hoje",
+      "calls": "chamadas",
+      "answered": "atendidas",
+      "missed": "perdidas",
+      "open": "Abrir as chamadas de hoje"
+    }
   },
   "activeCalls": {
     "noActiveCalls": "Nenhuma chamada ativa",
@@ -185,7 +194,8 @@
     "pauseReason": "Motivo",
     "pickReason": "Escolha um motivo",
     "pauseTitle": "Colocar {{member}} como Indisponível",
-    "pauseHint": "Indisponível é sempre registrado com um motivo, para que a aderência distinga trabalho de pausas."
+    "pauseHint": "Indisponível é sempre registrado com um motivo, para que a aderência distinga trabalho de pausas.",
+    "longestWait": "Maior espera"
   },
   "agentBoard": {
     "tab": "Agentes",
@@ -196,7 +206,14 @@
     "setReady": "Definir Pronto",
     "setNotReady": "Definir Não pronto",
     "logoutTitle": "Encerrar a sessão de {{agent}}?",
-    "logoutConfirm": "{{agent}} sai de todas as filas e deixa de receber as chamadas delas."
+    "logoutConfirm": "{{agent}} sai de todas as filas e deixa de receber as chamadas delas.",
+    "filterAll": "Todos",
+    "filterAgents": "Agentes de fila",
+    "filterExtensions": "Ramais",
+    "inQueues": "Nas filas",
+    "setAvailable": "Definir Disponível",
+    "setBreak": "Definir Pausa",
+    "offlineOnBreak": "Desconectado · {{reason}}"
   },
   "callLog": {
     "viewManage": "Visualize e gerencie registros de chamadas",
@@ -271,7 +288,9 @@
       "audioScore": "Pontuação de áudio (MES)",
       "rtt": "RTT (tempo de ida e volta)",
       "packets": "{{count}} pacotes",
-      "customer": "Cliente"
+      "customer": "Cliente",
+      "packetsPct": "{{count}} pacotes ({{pct}}%)",
+      "agent": "Agente"
     },
     "journey": {
       "title": "Jornada da chamada",
@@ -336,7 +355,125 @@
     "recordingForbidden": "Você não tem permissão para reproduzir esta gravação",
     "exportCsv": "Baixar CSV",
     "exportCsvHint": "Baixar estas chamadas como arquivo CSV (até 50.000 linhas)",
-    "exportFailed": "Não foi possível baixar o arquivo CSV."
+    "exportFailed": "Não foi possível baixar o arquivo CSV.",
+    "speed": "Velocidade de reprodução: {{rate}}×",
+    "qr": {
+      "verdict": {
+        "good": "Chamada limpa",
+        "fair": "Algumas falhas",
+        "poor": "Áudio ruim",
+        "delay": "Atraso perceptível",
+        "none": "Não medida"
+      },
+      "whereShort": {
+        "agent": "internet do agente",
+        "customer": "lado do cliente",
+        "both": "ambos os lados"
+      },
+      "where": {
+        "agent": "Onde estava o problema: na conexão de internet do agente. O lado do cliente estava limpo.",
+        "customer": "Onde estava o problema: na rede do cliente ou na operadora. A conexão do agente estava limpa.",
+        "both": "Problemas nos dois lados: na conexão do agente e no lado do cliente."
+      },
+      "lost": "{{pct}}% perdido",
+      "clean": "Limpo",
+      "notMeasured": "não medido",
+      "notRecorded": "não registrado",
+      "nodeCall": "Chamada",
+      "carrier": "operadora",
+      "legend": "Faixa superior: a voz do agente indo até o cliente. Faixa inferior: a voz do cliente voltando.",
+      "legendSingle": "Faixa superior: áudio que chega ao PBX. Faixa inferior: áudio que o PBX enviou.",
+      "singleNote": "Esta chamada é de antes de os dois lados serem registrados, então estes números são do lado que desligou primeiro.",
+      "technical": "Detalhes técnicos",
+      "summary": "Resumo",
+      "noProblems": "Nenhum problema detectado",
+      "mode": "Modo",
+      "overall": "Pontuação geral",
+      "modes": {
+        "transcoding": "Transcodificação",
+        "passthrough": "Passagem direta",
+        "unknown": "Não registrado"
+      },
+      "colAgent": "Agente",
+      "colCustomer": "Cliente",
+      "colCall": "Chamada (lado não registrado)",
+      "name": "Nome",
+      "duration": "Duração",
+      "codec": "Codec",
+      "rtt": "Ida e volta (ms)",
+      "mediaAddr": "Endereço de mídia",
+      "signalAddr": "Endereço de sinalização",
+      "fromPbx": "Áudio do PBX",
+      "toPbx": "Áudio para o PBX",
+      "score": "Pontuação",
+      "loss": "Perda de pacotes %",
+      "packets": "Número de pacotes",
+      "jitter": "Jitter (ms)",
+      "grade": {
+        "good": "Bom",
+        "fair": "Razoável",
+        "poor": "Ruim",
+        "none": ""
+      },
+      "dir": {
+        "agentToPbx": "Agente para o PBX",
+        "pbxToAgent": "PBX para o agente",
+        "pbxToCustomer": "PBX para o cliente",
+        "customerToPbx": "Cliente para o PBX",
+        "toPbx": "Para o PBX",
+        "fromPbx": "Do PBX"
+      },
+      "delayMs": "{{ms}} ms de atraso"
+    },
+    "adv": {
+      "badTime": "Segundos ou m:ss",
+      "min": "No mínimo",
+      "max": "No máximo",
+      "title": "Pesquisa avançada",
+      "hint": "Todos os campos são opcionais e se combinam. ID da chamada e ID único são exatos e pesquisam todo o histórico.",
+      "callId": "ID da chamada (exato)",
+      "uniqueId": "ID único (exato, qualquer perna)",
+      "number": "Número",
+      "did": "DID (o número discado)",
+      "agent": "Ramal do agente",
+      "queue": "Fila",
+      "trunk": "Tronco",
+      "cause": "Causa do desligamento",
+      "any": "Qualquer",
+      "endedBy": "Encerrada por",
+      "recording": "Gravação",
+      "recorded": "Gravada",
+      "notRecorded": "Não gravada",
+      "duration": "Duração",
+      "talk": "Tempo de conversa",
+      "wait": "Espera (entrada)",
+      "reset": "Redefinir",
+      "apply": "Pesquisar",
+      "didShort": "DID",
+      "uniqueIdShort": "ID único",
+      "active": "{{count}} filtros avançados",
+      "numberPh": "Chamador ou destino"
+    },
+    "cause": {
+      "16": "Desligamento normal",
+      "17": "Usuário ocupado",
+      "18": "Usuário não responde",
+      "19": "Sem resposta",
+      "20": "Assinante ausente",
+      "21": "Chamada rejeitada",
+      "1": "Número não atribuído",
+      "3": "Sem rota para o destino",
+      "27": "Destino fora de serviço",
+      "28": "Formato de número inválido",
+      "31": "Normal, não especificado",
+      "34": "Nenhum circuito disponível",
+      "38": "Rede fora de serviço",
+      "41": "Falha temporária",
+      "42": "Congestionamento na comutação",
+      "127": "Interconexão, não especificado"
+    },
+    "masked": "Atendida por outra equipa",
+    "maskedHint": "Esta fila é partilhada: outra equipa atendeu a chamada."
   },
   "recordings": {
     "loading": "Carregando gravações…",
@@ -349,7 +486,8 @@
     "delete": "Excluir gravação",
     "deleteTitle": "Excluir esta gravação?",
     "deleteMessage": "A gravação da chamada de {{from}} para {{to}} em {{when}} é excluída do servidor. A chamada continua no histórico de chamadas. Não é possível desfazer.",
-    "deleted": "Gravação excluída."
+    "deleted": "Gravação excluída.",
+    "fileMissing": "Arquivo ausente"
   },
   "softphone": {
     "title": "Softphone",
@@ -410,7 +548,10 @@
     },
     "levelMic": "Microfone (sua voz)",
     "levelSpeaker": "Alto-falante (volume recebido)",
-    "lastCall": "Última chamada"
+    "lastCall": "Última chamada",
+    "reconnectHint": "Não registrado: recarregue as configurações e reconecte",
+    "refreshHint": "Recarregar as configurações do telefone",
+    "webrtcOffHint": "O telefone do navegador está desativado para o seu usuário. Use o telefone de mesa ou o celular; seu status, pausas e Não perturbe continuam funcionando aqui."
   },
   "users": {
     "title": "Todos os usuários",
@@ -418,8 +559,6 @@
     "addNewUser": "Adicionar novo usuário",
     "editUser": "Editar usuário",
     "updateUser": "Atualizar usuário",
-    "extensionRequired": "Escolha um ramal para o novo agente.",
-    "joinsYourGroups": "O novo agente entra nos seus grupos automaticamente.",
     "addUser": "Adicionar usuário",
     "noUsers": "Ainda não há usuários. Adicione um acima.",
     "loading": "Carregando usuários...",
@@ -477,11 +616,37 @@
     "noMatches": "Nenhum utilizador corresponde a \"{{query}}\"",
     "deleteTitle": "Excluir usuário?",
     "searchExtension": "Pesquisar ramal…",
-    "loginPasswordHint": "Apenas para entrar no OpDesk. Não altera a senha SIP.",
+    "loginPasswordHint": "Apenas para entrar no {{brand}}. Não altera a senha SIP.",
     "sipPassword": "Nova senha SIP",
     "sipPasswordHint": "Com a qual os telefones e softphones se registram. Deixe em branco para manter a atual. Alterá-la desconecta todos os telefones do ramal.",
     "sipPasswordRule": "A senha SIP precisa de 8 a 64 caracteres, com letras e dígitos, sem espaços nem aspas.",
-    "sipSaveFailed": "Usuário salvo, mas a alteração da senha SIP falhou."
+    "sipSaveFailed": "Usuário salvo, mas a alteração da senha SIP falhou.",
+    "usesSipPassword": "Igual à senha SIP",
+    "useSipPasswordLabel": "Entrar no {{brand}} com a senha SIP",
+    "useSipPasswordHint": "Desativado por padrão: a senha de acesso e a senha SIP são separadas. Ativado, a senha de acesso passa a ser a senha SIP ao salvar (a nova acima, ou senão a atual). Alterações posteriores da senha SIP não a alteram de novo.",
+    "sipPasswordUnreadable": "Não foi possível ler a senha SIP do ramal. Digite uma senha de acesso ou defina uma nova senha SIP.",
+    "sipPasswordTooShort": "A senha SIP tem menos de 8 caracteres, curta demais para entrar. Defina uma nova senha SIP ou digite uma senha de acesso.",
+    "grant": {
+      "queue": "Fila",
+      "extension": "Ramal",
+      "queues": "Filas",
+      "queuesHint": "A fila inteira, atenda quem atender.",
+      "selectQueues": "Selecione filas",
+      "extensions": "Ramais individuais",
+      "extensionsHint": "Um agente, sem todo o grupo.",
+      "selectExtensions": "Selecione ramais",
+      "control": "Pode controlar",
+      "controlHint": "Desmarcado = só ver: vê e pode ouvir (conforme os modos acima), mas não pode pausar, desligar da fila, terminar ou transferir."
+    },
+    "accessAll": "Tudo",
+    "noAccess": "Nada atribuído",
+    "manyAssignments": "{{count}} atribuições",
+    "team": "Equipa",
+    "teamLabel": "Grupo",
+    "teamHint": "Um grupo por agente. Uma mudança vale a partir de agora: as chamadas anteriores ficam com o grupo antigo.",
+    "teamNeedsExtension": "Associe primeiro um ramal: um agente pertence a um grupo através do ramal.",
+    "teamConflict": "Ainda em {{list}}: escolha um para resolver.",
+    "grantsIntro": "Pelo que este supervisor é responsável. Um grupo cobre os seus agentes e filas (e as chamadas enquanto lá estiveram); uma fila ou ramal atribuído aqui cobre-o a partir de hoje."
   },
   "groups": {
     "title": "Todos os grupos",
@@ -526,7 +691,30 @@
     "queuesCount_other": "{{count}} filas",
     "supervisorsCount_one": "{{count}} supervisor",
     "supervisorsCount_other": "{{count}} supervisores",
-    "deleteTitle": "Excluir grupo?"
+    "deleteTitle": "Excluir grupo?",
+    "history": {
+      "now": "agora",
+      "start": "o início",
+      "title": "Histórico de grupos de {{ext}}",
+      "none": "Nunca esteve num grupo",
+      "from": "Desde",
+      "to": "Até",
+      "open": "Histórico de grupos"
+    },
+    "archiveTitle": "Arquivar o grupo?",
+    "archiveConfirm": "\"{{name}}\" desaparece das listas e as filas e supervisores são desvinculados agora. O histórico de chamadas mantém-se.",
+    "archive": "Arquivar",
+    "groupArchived": "Grupo arquivado",
+    "archiveHasAgents": "Mova primeiro os agentes para outro grupo",
+    "agentMoved": "Ramal {{ext}} atualizado",
+    "viewOnly": "só ver",
+    "inGroup": "em {{name}}",
+    "conflictsIntro": "Estes agentes ainda estão em mais de um grupo (de antes de um grupo por agente). Escolha o grupo de cada um:",
+    "keepIn": "Manter em {{name}}",
+    "noGroup": "Sem grupo",
+    "noGroupCount": "Sem grupo ({{count}})",
+    "supervisorsFromUsers": "Os supervisores são atribuídos no seu utilizador (Utilizadores → Editar).",
+    "movingIn": "Ao guardar, {{list}} sai do grupo atual a partir de agora. As chamadas anteriores ficam com esse grupo."
   },
   "supervisor": {
     "listen": {
@@ -623,7 +811,7 @@
         "uniqueid": "ID único"
       },
       "connection": "Conexão",
-      "connectionSub": "Onde o OpDesk acessa seu CRM e como ele se autentica.",
+      "connectionSub": "Onde o {{brand}} acessa seu CRM e como ele se autentica.",
       "stored": "salvo",
       "verifySSLDesc": "Desative apenas se o CRM usar um certificado autoassinado.",
       "blockPrivate": "Bloquear endereços privados / LAN (SSRF estrito)",
@@ -806,7 +994,7 @@
       "createdTitle": "Chave de API criada",
       "disable": "Desativar",
       "editTitle": "Editar chave de API",
-      "emptyHintIntegrate": "Adicione uma para integrar com o OpDesk.",
+      "emptyHintIntegrate": "Adicione uma para integrar com o {{brand}}.",
       "emptyTitle": "Ainda não há chaves de API",
       "enable": "Ativar",
       "expires": "Expira",
@@ -848,7 +1036,14 @@
       },
       "selectedCount": "{{count}} selecionados",
       "updateFailed": "Falha ao atualizar a chave de API",
-      "yourKey": "Sua chave"
+      "yourKey": "Sua chave",
+      "limit": "Limitar a",
+      "limitHint": "Deixe os três vazios para todos os dados. Caso contrário a chave lê só estes grupos, filas e ramais, com todo o histórico.",
+      "limitGroups": "Grupos",
+      "limitQueues": "Filas",
+      "limitExtensions": "Ramais",
+      "limited": "{{count}} limitados",
+      "allData": "Todos os dados"
     },
     "home": {
       "allSettings": "Todas as configurações",
@@ -856,7 +1051,9 @@
         "contactCenter": "Central de atendimento",
         "telephony": "Telefonia e rede",
         "recording": "Gravação e conformidade",
-        "access": "Integrações e acesso"
+        "access": "Integrações e acesso",
+        "security": "Segurança",
+        "general": "Geral"
       },
       "desc": {
         "analytics": "Meta de SLA, janela de FCR e limite de abandono rápido.",
@@ -867,7 +1064,9 @@
         "sipTls": "SIP criptografado na porta 5061 para softphones tradicionais.",
         "codecs": "Os codecs que cada ramal oferece, em ordem de preferência.",
         "recordingPolicy": "Grave chamadas por direção e ramal; onde os arquivos ficam e por quanto tempo são mantidos.",
-        "notReadyCodes": "Motivos de Indisponível, o limite de pós-atendimento e a redefinição diária do turno."
+        "notReadyCodes": "Motivos de Indisponível, o limite de pós-atendimento e a redefinição diária do turno.",
+        "firewall": "Permita apenas os países escolhidos (GeoIP) e bloqueie endereços que falham repetidamente ao entrar (fail2ban).",
+        "branding": "Nome do produto, slogan, logotipo e cor da marca em todo o aplicativo."
       },
       "noMatches": "Nenhuma configuração corresponde à sua pesquisa.",
       "searchPlaceholder": "Pesquisar configurações…",
@@ -878,13 +1077,19 @@
         "noActiveCodes": "Nenhum código ativo",
         "noKeys": "Nenhuma chave ativa",
         "sla": "Meta de SLA {{n}}s",
-        "wakeHold": "Espera de {{n}}s"
+        "wakeHold": "Espera de {{n}}s",
+        "geoip": "GeoIP · {{list}}",
+        "geoipOff": "GeoIP desativado",
+        "brandCustom": "Personalizada",
+        "brandDefault": "Padrão"
       },
       "title": {
         "apiKeys": "Chaves de API",
         "mobileWake": "Despertar móvel",
         "codecs": "Codecs de áudio",
-        "recording": "Gravação de chamadas"
+        "recording": "Gravação de chamadas",
+        "firewall": "Firewall",
+        "branding": "Marca"
       }
     },
     "mobileWake": {
@@ -970,7 +1175,7 @@
       "vadFiles": "Arquivos de atividade de voz",
       "vadDelete": "Excluir os arquivos por interlocutor após a análise",
       "vadDeleteDesc": "As partes -sp1/-sp2 só são necessárias por pouco tempo para calcular a atividade de voz; ativado por padrão.",
-      "hookConflict": "A gravação está ligada, mas não é o OpDesk que está gravando: {{files}} já define os hooks predial do PBX (outro gravador de chamadas está instalado). Os controles de direção e ramal abaixo não têm efeito até que esse gravador seja desligado."
+      "hookConflict": "A gravação está ligada, mas não é o {{brand}} que está gravando: {{files}} já define os hooks predial do PBX (outro gravador de chamadas está instalado). Os controles de direção e ramal abaixo não têm efeito até que esse gravador seja desligado."
     },
     "webhooks": {
       "metaDirections": "{{method}} · {{active}}/{{total}} direções"
@@ -991,7 +1196,56 @@
       "shiftResetOffSaved": "Redefinição diária desativada: os temporizadores de status continuam.",
       "shiftResetSaveFailed": "Não foi possível salvar o horário de redefinição do turno.",
       "saving": "Salvando…",
-      "save": "Salvar alterações"
+      "save": "Salvar alterações",
+      "wrapUpMode": "Pós-atendimento",
+      "wrapUpModeHelp": "Trabalho pós-chamada após uma chamada de fila. Desativado: o agente fica Disponível assim que a chamada termina. Até um limite de tempo: pausado por no máximo os segundos abaixo, podendo terminar antes. Até o agente concluir: pausado até tocar em Concluir. Vale a partir da próxima chamada concluída; desativar também encerra os pós-atendimentos em andamento.",
+      "wrapUpModeOff": "Desativado",
+      "wrapUpModeLimit": "Até um limite de tempo",
+      "wrapUpModeUnlimited": "Até o agente concluir",
+      "wrapUpLimitHelp": "Tempo máximo que um agente fica em pós-atendimento antes de voltar a Disponível ({{min}}–{{max}} s).",
+      "wrapUpDisabledSaved": "Pós-atendimento desativado: os agentes voltam direto a Disponível após cada chamada."
+    },
+    "branding": {
+      "preview": "Pré-visualização",
+      "previewButton": "Ação principal",
+      "previewLink": "Link e texto selecionado",
+      "identity": "Nome e slogan",
+      "name": "Nome do produto",
+      "nameHint": "Exibido no cabeçalho, na página de login, na aba do navegador e em textos do aplicativo. Vazio usa {{def}}.",
+      "tagline": "Slogan",
+      "taglineHint": "A linha abaixo do nome, igual em todos os idiomas. Vazio mantém o texto traduzido padrão.",
+      "logo": "Logotipo",
+      "uploadLogo": "Enviar logotipo",
+      "replaceLogo": "Substituir logotipo",
+      "removeLogo": "Remover",
+      "logoHint": "Uma imagem quadrada: PNG, JPEG, WebP ou SVG. As imagens são redimensionadas para 256 × 256. Também usada como ícone da aba.",
+      "logoBadType": "Escolha uma imagem PNG, JPEG, WebP ou SVG.",
+      "logoTooLarge": "A imagem é grande demais mesmo após o redimensionamento. Tente uma imagem mais simples ou um SVG com menos de 45 KB.",
+      "logoBadImage": "Não foi possível ler este arquivo como imagem.",
+      "color": "Cor da marca",
+      "colorDefault": "Padrão",
+      "customColor": "Cor personalizada",
+      "colorAdjusted": "Esta cor fica um pouco mais clara ou escura em um dos temas para que o texto continue legível.",
+      "save": "Salvar alterações",
+      "saving": "Salvando…",
+      "saved": "Marca salva. Todos a verão na próxima vez que uma página carregar.",
+      "saveFailed": "Não foi possível salvar a marca.",
+      "reset": "Restaurar padrões",
+      "resetTitle": "Restaurar a marca?",
+      "resetMessage": "O nome, o slogan, o logotipo e a cor voltam ao padrão para todos.",
+      "resetDone": "Marca restaurada para o padrão.",
+      "preset": {
+        "blue": "Azul",
+        "teal": "Verde-azulado",
+        "green": "Verde",
+        "indigo": "Índigo",
+        "purple": "Roxo",
+        "rose": "Rosa",
+        "orange": "Laranja",
+        "slate": "Ardósia"
+      },
+      "hexCode": "Código hexadecimal",
+      "pickColor": "Escolher uma cor"
     }
   },
   "time": {
@@ -1052,7 +1306,14 @@
     "allStatuses": "Todos os status",
     "inCall": "Em chamada",
     "latency": "Latência",
-    "account": "Conta"
+    "account": "Conta",
+    "chart": "Gráfico",
+    "table": "Tabela",
+    "viewAs": "Mostrar {{name}} como",
+    "yes": "Sim",
+    "no": "Não",
+    "on": "Ativado",
+    "off": "Desativado"
   },
   "analytics": {
     "subtitle": "Métricas de desempenho do call center",
@@ -1064,7 +1325,13 @@
       "queues": "Desempenho de filas",
       "agents": "Desempenho de agentes",
       "adherence": "Aderência",
-      "drilldown": "Explorador"
+      "drilldown": "Explorador",
+      "extensions": "Ramais",
+      "traffic": "Tráfego",
+      "callers": "Chamadores e linhas",
+      "quality": "Qualidade das chamadas",
+      "people": "Pessoas",
+      "activity": "Atividade e aderência"
     },
     "period": {
       "last7": "Últimos 7 dias",
@@ -1113,7 +1380,8 @@
       "offered": "Oferecidas",
       "detailTitle": "Detalhe da fila",
       "allQueues": "Todas as filas",
-      "waitTitle": "Quanto tempo os chamadores esperaram"
+      "waitTitle": "Quanto tempo os chamadores esperaram",
+      "waited": "Tempo de espera"
     },
     "agents": {
       "rank": "#",
@@ -1121,7 +1389,13 @@
       "trend7d": "Tendência 7d",
       "agents": "agentes",
       "compareTitle": "Comparar agentes",
-      "compareBy": "Comparar por"
+      "compareBy": "Comparar por",
+      "missed": "Perdidas",
+      "missedNotRatedTip": "Excluídas da taxa de atendimento",
+      "missedBusy": "{{n}} em outra chamada",
+      "missedShort_one": "{{n}} toque curto",
+      "missedShort_other": "{{n}} toques curtos",
+      "missedShort_many": "{{n}} toques curtos"
     },
     "drilldown": {
       "title": "Explorador detalhado",
@@ -1161,7 +1435,10 @@
       "saved": "Salvo!",
       "saveFailed": "Falha ao salvar",
       "unitDays": "dias",
-      "unitSeconds": "segundos"
+      "unitSeconds": "segundos",
+      "countingTitle": "O que os relatórios contam",
+      "countInternal": "Contar chamadas internas",
+      "countInternalHint": "Chamadas entre ramais. Desativado: saem de todos os relatórios e gráficos, e os números de chamadas internas ficam ocultos. O Histórico de chamadas continua a listá-las."
     },
     "directions": {},
     "overview": {
@@ -1170,7 +1447,22 @@
       "queueService": "Atendimento das filas",
       "viaQueue": "Fila",
       "direct": "Diretas",
-      "byHour": "Chamadas por hora do dia"
+      "byHour": "Chamadas por hora do dia",
+      "byDid": "Chamadas de entrada por DID",
+      "did": "DID",
+      "traffic": "Tráfego e padrões",
+      "viewVolume": "Volume",
+      "viewHours": "Horas de pico",
+      "viewHeatmap": "Mapa de calor semanal",
+      "viewDid": "Por DID",
+      "heatAll": "Todas as chamadas",
+      "heatUnanswered": "Não atendidas",
+      "statusMix": "Resultados das chamadas",
+      "whoEnded": "Quem encerrou a chamada",
+      "calls": "Chamadas",
+      "share": "Participação",
+      "answeredCalls": "{{count}} chamadas atendidas",
+      "heatCell": "{{day}} {{hour}}: {{count}} chamadas ({{missed}} de entrada não atendidas)"
     },
     "tip": {
       "agents": {
@@ -1201,6 +1493,9 @@
         "slaContribution": {
           "text": "Com que frequência este agente atendeu a tempo as chamadas de fila. Em branco se não atende chamadas de fila.",
           "formula": "atendidas a tempo ÷ chamadas de fila atendidas"
+        },
+        "missed": {
+          "text": "Chamadas de entrada que tocaram para este agente e não foram atendidas. Um toque enquanto ele já estava em outra chamada, ou mais curto que a configuração de abandono rápido, continua listado aqui, mas fica fora da taxa de atendimento."
         }
       },
       "kpi": {
@@ -1229,6 +1524,18 @@
         },
         "byHour": {
           "text": "Todas as chamadas do período pela hora em que começaram — de entrada, de saída e internas: as horas mais movimentadas."
+        },
+        "byDid": {
+          "text": "Chamadas de entrada por número discado pelo chamador, com o nome da rota de entrada que o PBX lhe atribui: quais linhas trazem as chamadas."
+        },
+        "traffic": {
+          "text": "As chamadas do período ao longo do tempo e da semana: volume por dia, como terminaram as chamadas de entrada, as horas de pico, um mapa de calor por dia da semana e hora, e as linhas (DIDs) por onde chegaram."
+        },
+        "statusMix": {
+          "text": "Todas as chamadas do período pela forma como terminaram, os mesmos resultados exibidos no Histórico de chamadas. Uma barra abre essas chamadas."
+        },
+        "whoEnded": {
+          "text": "Chamadas de clientes atendidas por quem desligou: o agente, o cliente ou o sistema (uma transferência, um tempo esgotado). Não registrado quando os registros de desligamento da chamada não informam."
         }
       },
       "queues": {
@@ -1263,6 +1570,20 @@
         "status": {
           "text": "Como a chamada terminou, com as mesmas palavras do histórico de chamadas."
         }
+      },
+      "extensions": {
+        "total": {
+          "text": "Todas as chamadas de que este ramal participou: de entrada, de saída e internas."
+        },
+        "missed": {
+          "text": "Chamadas de entrada que tocaram neste ramal e não foram atendidas."
+        },
+        "outAns": {
+          "text": "Chamadas de saída que o outro lado atendeu."
+        },
+        "internal": {
+          "text": "Chamadas de ou para outro ramal; uma chamada entre dois ramais conta para ambos."
+        }
       }
     },
     "export": {
@@ -1273,7 +1594,9 @@
       "trendTitle": "Chamadas por dia como arquivo CSV",
       "queuesTitle": "Os números de cada fila como arquivo CSV",
       "heatmapTitle": "Chamadas por dia da semana e hora como arquivo CSV",
-      "agentsTitle": "Os números de cada agente como arquivo CSV"
+      "agentsTitle": "Os números de cada agente como arquivo CSV",
+      "excel": "Excel",
+      "pdfTitle": "Imprimir esta página ou salvá-la como PDF"
     },
     "agentCalls": {
       "open": "Ver as chamadas deste agente",
@@ -1281,10 +1604,212 @@
       "other": "Não conectadas",
       "otherHint": "O outro lado não atendeu, estava ocupado ou inacessível, ou a linha falhou",
       "missedHint": "Tocou para este agente e ele não atendeu, incluindo chamadas atendidas por um colega",
+      "missedHintMine": "Tocou para você e ninguém atendeu: o cliente desligou ou parou de tocar",
       "number": "Número",
       "takenBy": "Atendida por {{id}}",
       "callCount_one": "{{count}} chamada",
       "callCount_other": "{{count}} chamadas"
+    },
+    "explore": {
+      "show": "Mostrar estas chamadas",
+      "openNamed": "Mostrar as chamadas {{name}}",
+      "talked": "Atendidas (todas as conversas)",
+      "notTalked": "Não atendidas (todos os resultados)",
+      "route": "Rota",
+      "anyRoute": "Fila e direta",
+      "viaQueue": "Por uma fila",
+      "direct": "Direta (entrada)",
+      "open": "Mostrar estas chamadas"
+    },
+    "my": {
+      "split": "{{in}} recebidas · {{out}} realizadas",
+      "notRated": "{{n}} não contadas na sua taxa de atendimento (em outra chamada ou toque curto)",
+      "trend": "Chamadas atendidas, últimos 7 dias",
+      "calls": "Minhas chamadas"
+    },
+    "endedBy": {
+      "agent": "Agente",
+      "customer": "Cliente",
+      "system": "Sistema",
+      "unknown": "Não registrado"
+    },
+    "extensions": {
+      "title": "Desempenho de ramais",
+      "count": "{{count}} ramais",
+      "export": "Os números de cada ramal como arquivo CSV",
+      "search": "Pesquisar ramal ou nome",
+      "outAnswered": "Saídas atendidas"
+    },
+    "people": {
+      "person": "Pessoa",
+      "sla": "SLA %",
+      "compareTitle": "Comparar pessoas",
+      "title": "Pessoas",
+      "kindFilter": "Mostrar",
+      "search": "Pesquisar nome ou ramal",
+      "shortRings": "{{count}} curtos",
+      "whileBusy": "{{count}} em outra chamada",
+      "count": "{{agents}} agentes · {{extensions}} ramais",
+      "all": "Todos ({{n}})",
+      "agents": "Agentes ({{n}})",
+      "extensions": "Ramais ({{n}})",
+      "back": "Todas as pessoas",
+      "short": "curtos",
+      "busy": "em outra chamada",
+      "agent": "Agente",
+      "extension": "Ramal"
+    },
+    "person": {
+      "overview": "Visão geral",
+      "activity": "Atividade e linha do tempo",
+      "calls": "Chamadas",
+      "queues": "Filas",
+      "queueCalls": "Chamadas",
+      "mes": "Qualidade das chamadas",
+      "byHour": "Chamadas por hora",
+      "inAnswered": "Entradas atendidas",
+      "byDay": "Chamadas por dia",
+      "timeline": "Linha do tempo",
+      "queueChip": "Fila {{q}}",
+      "mesHint": "{{n}} pernas medidas"
+    },
+    "dist": {
+      "hour": "Hora",
+      "answerPct": "% atendidas",
+      "avgWait": "Espera média",
+      "maxWait": "Espera máxima",
+      "avgTalk": "Conversa média",
+      "maxWaiting": "Máx. em espera",
+      "title": "Distribuição de chamadas",
+      "by": "Agrupar por",
+      "window": "Janela de tempo",
+      "from": "De",
+      "to": "Até",
+      "summary": "{{total}} chamadas, no máximo {{peak}} em espera ao mesmo tempo",
+      "dow": "Dia da semana",
+      "day": "Dia",
+      "week": "Semana",
+      "month": "Mês",
+      "didPick": "Linha (DID)",
+      "allDids": "Todas as linhas",
+      "did": "Linha (DID)"
+    },
+    "activity": {
+      "none": "Nenhuma atividade registrada neste período",
+      "sessions": "Sessões",
+      "registered": "Telefone registrado",
+      "loggedIn": "Conectado",
+      "available": "Disponível",
+      "idle": "Ocioso",
+      "onCall": "Em chamada",
+      "wrap": "Pós-atendimento",
+      "paused": "Pausado",
+      "dnd": "Não perturbe",
+      "occupancy": "Ocupação",
+      "rona": "Toques não atendidos",
+      "rejected": "Toques recusados",
+      "pauses": "Pausas por motivo",
+      "reason": "Motivo",
+      "productive": "Produtivo",
+      "time": "Tempo",
+      "stillIn": "Ainda conectado",
+      "queueLogin": "Conectado às filas",
+      "title": "Atividade e aderência",
+      "productiveShort": "Produtivo",
+      "summary": "Resumo",
+      "breakPart": "pausa {{t}}"
+    },
+    "service": {
+      "answered": "Atendidas por espera",
+      "abandoned": "Abandonadas por espera",
+      "causes": "Por que as chamadas não foram atendidas",
+      "noneUnanswered": "Todas as chamadas de entrada foram atendidas",
+      "calls": "Chamadas",
+      "endedBy": "Encerrada por",
+      "length": "Duração da chamada",
+      "lengthDesc": "Chamadas de clientes atendidas por tempo de conversa",
+      "talk": "Tempo de conversa",
+      "position": "Posição na fila ao abandonar",
+      "positionDesc": "Em que posição da fila os chamadores estavam quando desligaram",
+      "positionNone": "Indisponível: o PBX não grava o log da fila no banco de dados",
+      "positionCol": "Posição",
+      "movedUp": "Avançaram antes",
+      "positionShort": "Sem log da fila",
+      "longer": "Mais longas",
+      "within": "Dentro",
+      "delta": "Nesta faixa",
+      "answeredDesc": "{{n}} chamadas de entrada atendidas",
+      "abandonedDesc": "{{n}} chamadores desistiram",
+      "cumulative": "{{pct}} até aqui"
+    },
+    "callers": {
+      "number": "Número",
+      "last": "Última chamada",
+      "trunk": "Tronco",
+      "peak": "Pico (chamadas simultâneas)",
+      "from": "De",
+      "to": "Para",
+      "transfers": "Transferências",
+      "blind": "Cega",
+      "attended": "Assistida",
+      "callers": "Chamadores",
+      "destinations": "Destinos",
+      "dids": "Linhas (DIDs)",
+      "trunks": "Troncos",
+      "unique": "Chamadores",
+      "repeat": "Ligaram mais de uma vez",
+      "uniqueDest": "Números chamados",
+      "didCount": "Linhas usadas",
+      "view": "Mostrar",
+      "trunksAdmin": "Os troncos transportam as chamadas de todo o PBX, por isso só um administrador os vê.",
+      "noTransfers": "Nenhuma transferência registrada neste período",
+      "repeatCalls": "{{n}} chamadas"
+    },
+    "quality": {
+      "legs": "Pernas",
+      "poor": "Ruim",
+      "jitter": "Jitter",
+      "loss": "Perda",
+      "rtt": "Ida e volta",
+      "leg": "Perna",
+      "agentLeg": "Ramal",
+      "carrierLeg": "Operadora",
+      "codec": "Codec",
+      "none": "Nenhuma qualidade de chamada foi medida neste período",
+      "title": "Qualidade das chamadas",
+      "good": "Boa",
+      "fair": "Razoável",
+      "byExtension": "Por ramal",
+      "byTrunk": "Por tronco",
+      "worst": "Piores chamadas",
+      "noPoor": "Nenhuma chamada ruim neste período"
+    },
+    "intervals": {
+      "interval": "Intervalo",
+      "offered": "Oferecidas",
+      "queueLogin": "Login na fila",
+      "pause": "Pausa",
+      "event": "Evento",
+      "start": "Início",
+      "end": "Fim",
+      "title": "Intervalos das filas",
+      "history": "Histórico de login e pausas nas filas",
+      "noHistory": "Nenhum login ou pausa nas filas neste período"
+    },
+    "slice": {
+      "number": "Número {{v}}",
+      "did": "DID {{v}}",
+      "hour": "{{v}}:00 – {{v}}:59",
+      "remove": "Remover filtro {{v}}"
+    },
+    "dow": {
+      "mon": "Seg",
+      "tue": "Ter",
+      "wed": "Qua",
+      "thu": "Qui",
+      "fri": "Sex",
+      "sat": "Sáb",
+      "sun": "Dom"
     }
   },
   "agent": {
@@ -1343,8 +1868,46 @@
         "occupancy": {
           "text": "Do tempo em que esteve disponível, quanto foi gasto trabalhando. Acima de 85% por muito tempo é sinal de esgotamento.",
           "formula": "(em chamada + pós-atendimento) ÷ (em chamada + pós-atendimento + pronto)"
+        },
+        "registered": {
+          "text": "Tempo online: o telefone estava registrado, ou em repouso mas podendo ser acordado por push."
+        },
+        "available": {
+          "text": "Pronto para trabalhar: ocioso, em chamada ou em pós-atendimento.",
+          "formula": "ocioso + em chamada + pós-atendimento"
+        },
+        "idle": {
+          "text": "Disponível sem chamada. Passe o cursor sobre o número para ver a parte passada com Não perturbe ativado."
+        },
+        "queueLogin": {
+          "text": "Tempo conectado às filas. Independente da disponibilidade."
+        },
+        "outbound": {
+          "text": "Chamadas de saída realizadas, com o tempo de conversa das atendidas."
+        },
+        "loggedInQueue": {
+          "text": "Tempo conectado às filas. Independente de estar online; ramais simples não têm."
+        },
+        "firstOnline": {
+          "text": "Quando o telefone ficou online pela primeira vez no período."
+        },
+        "lastOffline": {
+          "text": "Quando o telefone ficou offline pela última vez. \"Online\" enquanto ainda estiver."
         }
-      }
+      },
+      "registered": "Registrado",
+      "available": "Disponível",
+      "idle": "Ocioso",
+      "idleOnDnd": "Ocioso em Não perturbe",
+      "queueLogin": "Login na fila",
+      "outbound": "Saída",
+      "outboundTalk": "Conversa",
+      "extensionTag": "ramal",
+      "typeFilter": "Mostrar",
+      "firstOnline": "Primeira vez online",
+      "lastOffline": "Última vez offline",
+      "onlineNow": "Online",
+      "loggedInQueue": "Conectado"
     },
     "noReasons": "Sem códigos de motivo",
     "unpaid": "pausa",
@@ -1358,7 +1921,9 @@
       "loggedOut": "Desconectado",
       "wrapUp": "Pós-atendimento",
       "queueLabel": "Fila: {{queue}}",
-      "deviceAsleep": "Pronto, mas o telefone está em repouso; acorda na próxima chamada"
+      "deviceAsleep": "Pronto, mas o telefone está em repouso; acorda na próxima chamada",
+      "breakOffline": "Pausa (offline)",
+      "break": "Pausa"
     },
     "codes": {
       "deleteFailed": "Não foi possível excluir esse código de motivo.",
@@ -1382,8 +1947,25 @@
       "source": {
         "ami": "telefone",
         "supervisor": "supervisor"
-      }
-    }
+      },
+      "registered": "Telefone registrado",
+      "queueLogin": "Login na fila",
+      "viaPush": "em repouso · push"
+    },
+    "offlineHint": "Offline: a disponibilidade começa quando o telefone se registra",
+    "asleepHint": "O app está em repouso; as chamadas o acordam por push",
+    "dndOff": "Desativar Não perturbe",
+    "queueLogin": "Entrar nas filas",
+    "queueLogout": "Sair das filas",
+    "pickBreak": "Pausa, com um motivo",
+    "pickBreakEndsDnd": "Pausa, com um motivo (desativa Não perturbe)",
+    "resume": "Retomar",
+    "dndOn": "Ativar Não perturbe",
+    "dndSub": "Entrada bloqueada · saída continua funcionando",
+    "pausedInQueues": "Pausado nas filas",
+    "lockedOnCall": "Os controles são liberados quando a chamada termina",
+    "extRegistered": "Ramal {{ext}} · Registrado",
+    "extNotRegistered": "Ramal {{ext}} · Não registrado"
   },
   "logs": {
     "tabs": {
@@ -1491,8 +2073,13 @@
     "order": "Ordem",
     "productiveHint": "Conta como trabalho pago (ex.: Reunião, Treinamento) em vez de pausa na aderência.",
     "activeHint": "Códigos inativos ficam ocultos do seletor do agente.",
-    "systemHint": "Usado pelo próprio OpDesk; não pode ser editado nem excluído.",
-    "reservedCode": "Códigos que começam com __ são reservados ao sistema."
+    "systemHint": "Usado pelo próprio {{brand}}; não pode ser editado nem excluído.",
+    "reservedCode": "Códigos que começam com __ são reservados ao sistema.",
+    "window": "Janela de pausa",
+    "windowMinutes": "{{count}} min",
+    "windowLabel": "Janela de pausa (minutos)",
+    "windowNone": "Sem janela",
+    "windowHint": "Se o telefone ficar offline durante esta pausa (notebook fechado, queda de internet), o tempo offline continua contando como esta pausa até este número de minutos desde o início da pausa; depois disso, conta como offline. Deixe vazio para não contar tempo offline."
   },
   "contacts": {
     "loading": "Carregando contatos…",
@@ -1572,7 +2159,7 @@
     "upload": "Enviar",
     "keepExisting": "Manter a atual",
     "title": "Despertar móvel",
-    "description": "Desperta um softphone móvel fechado para chamadas recebidas (RFC 8599). O telefone coloca seu token push no SIP REGISTER; o OpDesk envia o push, segura a chamada até ele se registrar de novo e então deixa tocar.",
+    "description": "Desperta um softphone móvel fechado para chamadas recebidas (RFC 8599). O telefone coloca seu token push no SIP REGISTER; o {{brand}} envia o push, segura a chamada até ele se registrar de novo e então deixa tocar.",
     "recommended": "App recomendado: Medut Softphone",
     "general": "Despertar móvel",
     "enabledHint": "Antes de discar para um ramal com vínculo push, envia o push e segura a chamada enquanto o app desperta.",
@@ -1615,7 +2202,7 @@
     "sipPassword": "Alterar senha SIP",
     "showNewQr": "Mostrar o novo QR do celular",
     "sipNote": "Todos os telefones e softphones do seu ramal saem e precisam entrar de novo com a nova senha (leia o novo QR).",
-    "current": "Senha atual do OpDesk",
+    "current": "Senha atual do {{brand}}",
     "currentSipHint": "Sua senha de login, para confirmar que é você.",
     "newSip": "Nova senha SIP",
     "new": "Nova senha",
@@ -1630,8 +2217,8 @@
   "profile": {
     "title": "Meu perfil",
     "accountDesc": "Seus dados de acesso.",
-    "languageDesc": "O idioma em que o OpDesk é exibido neste navegador.",
-    "passwordDesc": "A senha com que você entra no OpDesk.",
+    "languageDesc": "O idioma em que o {{brand}} é exibido neste navegador.",
+    "passwordDesc": "A senha com que você entra no {{brand}}.",
     "sipDesc": "A senha com que seus telefones e softphones se registram.",
     "qrDesc": "Escaneie com o Medut Softphone para adicionar seu ramal."
   },
@@ -1664,6 +2251,7 @@
       "ringing": "Tocando",
       "waiting": "Chamadas em espera",
       "peopleReached": "{{reached}} de {{people}} números alcançados",
+      "totalSplit": "{{in}} de entrada · {{out}} de saída",
       "totalSplitInternal": "{{in}} de entrada · {{out}} de saída · {{internal}} internas"
     },
     "now": "Agora",
@@ -1787,7 +2375,9 @@
     "password": "Senha",
     "fullName": "Nome completo",
     "role": "Função",
-    "phoneNumber": "Número de telefone"
+    "phoneNumber": "Número de telefone",
+    "date": "Data",
+    "hour": "Hora"
   },
   "direction": {
     "inbound": "Entrada",
@@ -1835,10 +2425,161 @@
       "delete": "Excluir",
       "apply": "Aplicar",
       "login": "Entrada",
-      "logout": "Saída"
-    }
+      "logout": "Saída",
+      "live": "Ação ao vivo",
+      "denied": "Recusado",
+      "play": "Reproduzido",
+      "download": "Transferido",
+      "export": "Exportado"
+    },
+    "retention": "Manter registos",
+    "retentionDays": "Manter {{count}} dias",
+    "retentionFailed": "Não foi possível guardar o tempo de retenção."
   },
   "profileStatus": {
-    "availability": "Disponibilidade"
+    "availability": "Disponibilidade",
+    "title": "Status",
+    "window": "Janela de pausa {{min}} min",
+    "wrapSub": "Conclua o pós-atendimento para receber chamadas",
+    "readySub": "Pronto para chamadas",
+    "queuesOutDnd": "Fora enquanto Não perturbe estiver ativado · restaurado depois",
+    "queuesOff": "Não recebe chamadas de fila",
+    "queuesPaused": "{{queues}} · pausado (em pausa)",
+    "queuesOn": "Recebendo chamadas de fila",
+    "turnsDndOff": "Desativa Não perturbe",
+    "switchBreak": "Trocar o motivo da pausa",
+    "pickReason": "Escolha um motivo",
+    "paid": "remunerada",
+    "dndSub": "Bloqueia a entrada, sai das filas"
+  },
+  "firewall": {
+    "unknownCountry": "Desconhecido",
+    "geoip": {
+      "confirmTitle": "Ativar o filtro GeoIP?",
+      "confirmBody": "Novas conexões de fora de {{list}} serão descartadas em todas as portas, incluindo troncos SIP e telefones no exterior que não estejam na lista de confiáveis.",
+      "turnOn": "Ativar",
+      "updated": "Dados de países atualizados.",
+      "updateHint": "Baixar agora as listas de países mais recentes (elas se atualizam sozinhas toda semana)",
+      "update": "Atualizar dados",
+      "tab": "GeoIP",
+      "statusLabel": "Status do GeoIP",
+      "active": "Filtrando",
+      "notApplied": "Ativado, não aplicado",
+      "dropped": "Pacotes descartados: {{n}}",
+      "dataDate": "Dados: {{date}}",
+      "noData": "Ainda não há dados de países: use Atualizar dados",
+      "you": "Você: {{ip}}",
+      "missingTool": "{{tool}} não está instalado neste servidor; o filtro GeoIP não pode ser aplicado.",
+      "conflicts": "Também em execução: {{list}}. Isso pode redefinir as regras; o {{brand}} as verifica novamente a cada 5 minutos.",
+      "title": "Lista de países permitidos",
+      "description": "Somente os países abaixo podem abrir novas conexões com este servidor, em todas as portas (SIP, RTP, web, SSH). Respostas a conexões feitas pelo servidor, endereços da LAN e a lista de confiáveis sempre passam.",
+      "enable": "Filtrar por país",
+      "countries": "Países permitidos",
+      "countriesHint": "Todo o resto é descartado enquanto o filtro estiver ativado.",
+      "pickCountries": "Escolher países…",
+      "searchCountries": "Pesquisar países…",
+      "downloading": "Baixando a lista de países…",
+      "persisted": "Salvo para a reinicialização",
+      "notPersisted": "Não salvo para a reinicialização",
+      "privateClient": "Sua conexão chega a este servidor a partir de {{ip}}, um endereço privado: um roteador, NAT ou proxy na frente do servidor está substituindo o endereço real do cliente. O GeoIP sempre deixa passar endereços privados, então não pode filtrar o tráfego que chega assim. Encaminhe as portas sem NAT de origem para que o servidor veja os IPs reais dos clientes."
+    },
+    "saved": "Salvo e aplicado.",
+    "f2b": {
+      "bannedMsg": "{{ip}} banido em {{jail}}.",
+      "unbannedMsg": "{{ip}} desbanido.",
+      "disableTitle": "Desativar esta jail?",
+      "disableBody": "{{jail}} deixa de monitorar seu log e seus banimentos são removidos.",
+      "disable": "Desativar",
+      "jailSaved": "{{jail}} atualizada.",
+      "permanent": "permanente",
+      "ip": "Endereço IP",
+      "jail": "Jail",
+      "bannedAt": "Banido em",
+      "until": "Até",
+      "unban": "Desbanir",
+      "opdeskLogins": "Logins do {{brand}}",
+      "maxretry": "Máx. de tentativas",
+      "findtime": "Janela",
+      "bantime": "Tempo de banimento",
+      "bannedCount": "Banidos",
+      "on": "Ativada",
+      "off": "Desativada",
+      "edit": "Editar limites",
+      "tab": "Fail2ban",
+      "notRunning": "O fail2ban não está em execução neste servidor.",
+      "bans": "Endereços banidos",
+      "noBans": "Ninguém está banido.",
+      "banIp": "Banir um endereço",
+      "ban": "Banir",
+      "jails": "Jails",
+      "jailsHint": "Um endereço que falhar \"Máx. de tentativas\" vezes dentro da \"Janela\" é banido em todas as portas pelo \"Tempo de banimento\". A jail opdesk monitora as entradas com falha no {{brand}} e as chaves de API rejeitadas.",
+      "editTitle": "Jail: {{jail}}",
+      "maxretryHint": "Falhas antes de um banimento. De 1 a 1000.",
+      "findtimeSecs": "Janela (segundos)",
+      "findtimeHint": "As falhas são contadas durante este período. De 60 a 2592000 (30 dias).",
+      "bantimeSecs": "Tempo de banimento (segundos)",
+      "bantimeHint": "De 60 a 31536000 (um ano), ou -1 para banir para sempre."
+    },
+    "country": "País",
+    "sections": "Seções do firewall",
+    "trusted": {
+      "title": "Endereços confiáveis",
+      "label": "Endereços IP e redes",
+      "hint": "Um por linha, ex.: 203.0.113.10 ou 198.51.100.0/24. Sempre liberados pelo GeoIP e nunca banidos pelo fail2ban. Adicione aqui os provedores de troncos SIP e os escritórios remotos.",
+      "addMine": "Adicionar meu endereço ({{ip}})",
+      "wouldBlock": "Seu próprio endereço não é permitido por estas configurações; o salvamento será recusado."
+    },
+    "logs": {
+      "tab": "Logs",
+      "loginFailed": "Falha no login",
+      "apiKeyFailed": "Chave de API inválida",
+      "detected": "Falha detectada",
+      "banned": "Banido",
+      "unbanned": "Desbanido",
+      "time": "Hora",
+      "event": "Evento",
+      "detail": "Jail / usuário",
+      "description": "Entradas com falha no {{brand}} e chaves de API rejeitadas, e o que o fail2ban detectou, baniu e desbaniu. Mais recentes primeiro.",
+      "empty": "Nenhum evento de segurança ainda.",
+      "files": "Arquivos no servidor:"
+    }
+  },
+  "extActions": {
+    "menu": "Ações para {{ext}}",
+    "lockedOnCall": "Pausa, fila e Não perturbe são liberados quando a chamada termina.",
+    "offline": "O telefone está offline. O status muda quando ele se registrar.",
+    "forceBreak": "Definir uma pausa",
+    "queuesDnd": "Fora enquanto Não perturbe estiver ativado · restaurado depois",
+    "timeline": "Abrir linha do tempo",
+    "calls": "Chamadas de hoje",
+    "call": "Ligar para {{ext}}",
+    "viewOnly": "Só ver: pode observar este ramal, não alterá-lo."
+  },
+  "extCard": {
+    "registered": "Registrado",
+    "asleep": "Em repouso, acorda por push",
+    "noQueues": "Sem filas · saída",
+    "outDnd": "Fora (Não perturbe)",
+    "notInQueues": "Fora das filas",
+    "inQueues": "Nas filas",
+    "window": "Janela de pausa {{min}} min"
+  },
+  "presenceToast": {
+    "queueIn": "conectou você às suas filas",
+    "queueOut": "desconectou você das suas filas",
+    "wrapDone": "concluiu o seu pós-atendimento",
+    "break": "colocou você em Pausa · {{reason}}",
+    "available": "colocou você como Disponível",
+    "dndOff": "desativou o seu Não perturbe",
+    "dndOn": "ativou Não perturbe para você"
+  },
+  "ws": {
+    "connected": "Conectado ao servidor",
+    "notConnected": "Não conectado ao servidor"
+  },
+  "export": {
+    "csv": "CSV",
+    "excel": "Excel",
+    "download": "Baixar como {{format}}"
   }
 }

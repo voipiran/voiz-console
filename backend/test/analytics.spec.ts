@@ -18,10 +18,13 @@ jest.mock('../src/db/db-manager', () => ({
   setSetting: jest.fn(),
   pruneStaleDeviceTokens: jest.fn(async () => 0),
   pruneWebhookDeliveries: jest.fn(async () => 0),
+  getDidNames: jest.fn(async () => ({ '0225550100': 'Sales line' })),
+  getExtensionNamesFromDb: jest.fn(async () => ({ '202': 'Omar Hassan', '201': '201' })),
+  getExtensionsFromDb: jest.fn(async () => ['201', '202', '203', '209']),
+  linkedidsWithExtensions: jest.fn(async () => new Set()),
 }));
 jest.mock('../src/services/call-log', () => ({
   callLog: jest.fn(),
-  classifyCdrDirection: jest.fn(() => 'IN'),
   // The CDR-only path of the real rule: talk time or an ANSWERED disposition is answered.
   mapCallOutcome: jest.fn(({ disposition, answered }: { disposition?: string; answered?: boolean }) =>
     answered || disposition === 'ANSWERED' ? 'ANSWERED' : disposition === 'NO ANSWER' ? 'UNANSWERED' : 'FAILURE'),
@@ -71,7 +74,9 @@ const cdrCalls = () => mocked(pool.query).mock.calls.filter((c) => c[2] === 'cdr
 
 beforeEach(() => {
   jest.clearAllMocks();
-  mocked(dbm.getSetting).mockImplementation(async (_k: string, d: unknown) => d);
+  // Count internal calls is off by default; most cases here count them, so they turn it on.
+  // The cases about the setting itself override this.
+  mocked(dbm.getSetting).mockImplementation(async (k: string, d: unknown) => (k === 'COUNT_INTERNAL_CALLS' ? '1' : d));
   A.clearAgentCallsCache();
 });
 
@@ -164,6 +169,11 @@ describe('queue KPI formulas', () => {
     expect(k.aht_secs).toBe(2); // 2.5 -> 2
   });
 
+  test("the agent column cuts a queue member's Local channel at '@' (Local/201@from-queue-... is 201)", () => {
+    expect(A.AGENT_EXT_EXPR).toBe("SUBSTRING_INDEX(SUBSTRING_INDEX(SUBSTRING_INDEX(last_leg.dstchannel, '@', 1), '-', 1), '/', -1)");
+    expect(A.queueCdrSql()).toContain(`${A.AGENT_EXT_EXPR}              AS agent_ext`);
+  });
+
   test('the queue run keeps to real queue legs and never reports a negative wait', () => {
     const sql = A.queueCdrSql();
     expect(sql).toContain("AND first_leg.dst REGEXP '^[0-9]+$'");
@@ -211,6 +221,32 @@ describe('dates', () => {
 const call = (over: Record<string, unknown>) => ({
   calldate: dt('2026-10-05 10:00:00'), src: '01011111111', dst: '800', duration: 60, talk: 40,
   disposition: 'ANSWERED', status: 'ANSWERED', extension: '201', call_type: 'IN', app: 'queue', linkedid: 'L1', ...over,
+});
+
+describe('one status per call on every page', () => {
+  it.each([
+    ['overview', () => A.computeExecutiveKpis('2026-10-05', '2026-10-05', {})],
+    ['trend', () => A.computeVolumeSeries('2026-10-05', '2026-10-05')],
+    ['agent performance', () => A.computeAgentPerformance('2026-10-05', '2026-10-05', {})],
+    ['extension report', () => A.computeExtensionReport('2026-10-05', '2026-10-05')],
+    ['drilldown', () => A.computeDrilldown('2026-10-05', '2026-10-05', {})],
+    ['call mix', () => A.computeCallMix('2026-10-05', '2026-10-05')],
+  ])('%s reads statuses with CEL, as Call History does', async (_name, run) => {
+    settings();
+    mocked(callLog).mockReset();
+    mocked(callLog).mockResolvedValue([call({})]);
+    await run();
+    expect(mocked(callLog).mock.calls.length).toBeGreaterThan(0);
+    for (const [opts] of mocked(callLog).mock.calls) expect(opts).toMatchObject({ outcomes: true });
+  });
+
+  it('Failed counts the CEL status too', () => {
+    const k = A.computeVolumeKpis([
+      call({ call_type: 'OUT', status: 'NETWORK_ERROR', talk: 0 }),
+      call({ call_type: 'OUT', status: 'FAILURE', talk: 0 }),
+    ]);
+    expect((k.outbound as Record<string, unknown>).failed_calls).toBe(2);
+  });
 });
 
 describe('executive KPIs', () => {
@@ -369,10 +405,29 @@ describe('agent performance', () => {
     const [b, a, c] = rows;
     expect(a).toMatchObject({ agent_name: 'Mona', sla_contribution_pct: 50.0, daily_trend: [0, 0, 0, 0, 0, 0, 2] });
     expect(b).toMatchObject({
-      agent_name: '202', inbound_calls: 3, outbound_calls: 1, sla_contribution_pct: 0.0,
+      agent_name: 'Omar Hassan', inbound_calls: 3, outbound_calls: 1, sla_contribution_pct: 0.0,
       daily_trend: [1, 0, 0, 0, 1, 1, 0], answer_rate: 100.0, talk_secs: 120, missed_calls: 1,
     });
     expect(c).toMatchObject({ aht_secs: null, sla_contribution_pct: null, daily_trend: [0, 0, 0, 0, 0, 0, 0] });
+  });
+
+  test('a miss while already talking, or a short ring, is kept out of the answer rate; ties share a rank', async () => {
+    settings({}, { window_days: 7, short_abandon_secs: 5, callback_window_hours: 24 });
+    mocked(callLog).mockResolvedValue([
+      // 201 talks 10:00:20-10:01:00 (60 s, 40 s talk).
+      call({ linkedid: 'A' }),
+      // Rings 201 at 10:00:30, while that call is up: busy.
+      call({ linkedid: 'B', src: '01022222222', calldate: dt('2026-10-05 10:00:30'), status: 'MISSED', disposition: 'NO ANSWER', talk: 0, duration: 20 }),
+      // A 3 s ring at 11:00: short.
+      call({ linkedid: 'C', src: '01033333333', calldate: dt('2026-10-05 11:00:00'), status: 'MISSED', disposition: 'NO ANSWER', talk: 0, duration: 3 }),
+      // A real miss at 12:00.
+      call({ linkedid: 'D', src: '01044444444', calldate: dt('2026-10-05 12:00:00'), status: 'MISSED', disposition: 'NO ANSWER', talk: 0, duration: 30 }),
+      call({ extension: '202', linkedid: 'E', src: '01055555555' }),
+    ]);
+    const rows = await A.computeAgentPerformance('2026-10-01', '2026-10-07', { allowedAgents: null });
+    const a = rows.find((r) => r.agent_extension === '201')!;
+    expect(a).toMatchObject({ missed_calls: 3, missed_while_busy: 1, missed_short: 1, inbound_rated: 2, answer_rate: 50.0 });
+    expect(rows.map((r) => [r.agent_extension, r.rank])).toEqual([['201', 1], ['202', 1]]);
   });
 
   test('unscoped, every credited extension is listed', async () => {
@@ -383,7 +438,110 @@ describe('agent performance', () => {
   });
 });
 
+describe('extension report', () => {
+  test('every extension in scope, quiet ones included; internal calls count for both parties', async () => {
+    settings();
+    mocked(callLog).mockResolvedValue([
+      call({}),                                                                   // 201 in, answered, talk 40
+      call({ status: 'MISSED', disposition: 'NO ANSWER', talk: 0 }),               // 201 missed
+      call({ call_type: 'OUT', app: 'direct', dst: '0100', talk: 60 }),            // 201 out, answered
+      call({ call_type: 'INTERNAL', app: 'direct', src: '201', dst: '202', extension: '202', talk: 30 }),
+      call({ extension: '203', call_type: 'OUT', app: 'direct', status: 'BUSY', disposition: 'BUSY', talk: 0 }),
+    ]);
+    const rows = await A.computeExtensionReport('2026-10-01', '2026-10-07', ['201', '202', '209']);
+    const by = Object.fromEntries(rows.map((r) => [r.extension, r]));
+    expect(Object.keys(by).sort()).toEqual(['201', '202', '209']); // 203 out of scope, 209 quiet
+    expect(by['201']).toMatchObject({ total_calls: 4, inbound_calls: 2, inbound_answered: 1, missed_calls: 1, outbound_calls: 1, outbound_answered: 1, internal_calls: 1, talk_secs: 130, aht_secs: 50 });
+    expect(by['202']).toMatchObject({ name: 'Omar Hassan', total_calls: 1, internal_calls: 1, talk_secs: 30, aht_secs: null });
+    expect(by['209']).toMatchObject({ total_calls: 0, talk_secs: 0 });
+    expect(rows[0].extension).toBe('201'); // busiest first
+  });
+});
+
+describe('call mix', () => {
+  test('calls by result in the shared order; who ended the answered customer calls', async () => {
+    settings();
+    mocked(callLog).mockResolvedValue([
+      call({ status: 'MISSED', ended_by: 'customer' }),
+      call({ status: 'ANSWERED', ended_by: 'agent' }),
+      call({ status: 'ANSWERED', ended_by: 'customer' }),
+      call({ status: 'ANSWERED', call_type: 'OUT', ended_by: 'system' }),
+      call({ status: 'ANSWERED', call_type: 'OUT' }),
+      call({ status: 'ANSWERED', call_type: 'INTERNAL', ended_by: 'agent' }), // not a customer call
+      call({ status: 'BUSY', call_type: 'OUT' }),
+    ]);
+    const m = await A.computeCallMix('2026-10-01', '2026-10-07');
+    expect(mocked(callLog).mock.calls.at(-1)![0]).toMatchObject({ outcomes: true });
+    expect(m.total).toBe(7);
+    expect(m.statuses.map((x) => [x.status, x.total])).toEqual([['ANSWERED', 5], ['BUSY', 1], ['MISSED', 1]]);
+    expect(m.statuses[0]).toMatchObject({ inbound: 2, outbound: 2, internal: 1 });
+    expect(m.ended_by).toEqual({
+      inbound: { agent: 1, customer: 1, system: 0, unknown: 0 },
+      outbound: { agent: 0, customer: 0, system: 1, unknown: 1 },
+    });
+  });
+
+  test('the week heatmap: weekday (Monday first) by hour, per direction', async () => {
+    settings();
+    // 2026-10-05 is a Monday.
+    mocked(callLog).mockResolvedValue([
+      call({ calldate: dt('2026-10-05 09:15:00') }),
+      call({ calldate: dt('2026-10-05 09:40:00'), status: 'MISSED', disposition: 'NO ANSWER', talk: 0 }),
+      call({ calldate: dt('2026-10-04 23:10:00'), call_type: 'OUT' }), // a Sunday
+    ]);
+    const { week_hour } = await A.computeVolumeSeries('2026-10-01', '2026-10-07');
+    expect(week_hour.inbound[0][9]).toBe(2);
+    expect(week_hour.inbound_answered[0][9]).toBe(1);
+    expect(week_hour.outbound[6][23]).toBe(1);
+  });
+});
+
 describe('volume series', () => {
+  test('with Count internal calls off, internal calls leave the figures', async () => {
+    settings();
+    const get = dbm.getSetting as jest.Mock;
+    const base = get.getMockImplementation()!;
+    get.mockImplementation(async (k: string, d: unknown) => (k === 'COUNT_INTERNAL_CALLS' ? '0' : base(k, d)));
+    mocked(callLog).mockResolvedValue([call({}), call({ call_type: 'INTERNAL', app: 'direct' })]);
+    const { hourly } = await A.computeVolumeSeries('2026-10-01', '2026-10-07');
+    expect(hourly.reduce((n, h) => n + h.internal, 0)).toBe(0);
+    expect(hourly.reduce((n, h) => n + h.inbound, 0)).toBe(1);
+    get.mockImplementation(base);
+  });
+
+  test('Count internal calls is off unless an admin turned it on', async () => {
+    settings();
+    const get = dbm.getSetting as jest.Mock;
+    const base = get.getMockImplementation()!;
+    // Never saved: the getter falls back to its default.
+    get.mockImplementation(async (k: string, d: unknown) => (k === 'COUNT_INTERNAL_CALLS' ? d : base(k, d)));
+    expect(await A.countInternalCalls()).toBe(false);
+    mocked(callLog).mockResolvedValue([call({}), call({ call_type: 'INTERNAL', app: 'direct' })]);
+    const { hourly } = await A.computeVolumeSeries('2026-10-01', '2026-10-07');
+    expect(hourly.reduce((n, h) => n + h.internal, 0)).toBe(0);
+    expect(hourly.reduce((n, h) => n + h.inbound, 0)).toBe(1);
+    get.mockImplementation(async (k: string, d: unknown) => (k === 'COUNT_INTERNAL_CALLS' ? '1' : base(k, d)));
+    expect(await A.countInternalCalls()).toBe(true);
+    get.mockImplementation(base);
+  });
+
+  test('inbound calls per DID, most first, named by their inbound route', async () => {
+    settings();
+    mocked(callLog).mockResolvedValue([
+      call({ did: '0225550100' }),
+      call({ did: '0225550100', status: 'MISSED', disposition: 'NO ANSWER', talk: 0 }),
+      call({ did: '0225550199' }),
+      call({ call_type: 'OUT', did: null }),
+      call({ did: null }), // an inbound call with no DID: left out, never a "None" row
+      call({}),
+    ]);
+    const { by_did } = await A.computeVolumeSeries('2026-10-01', '2026-10-07');
+    expect(by_did).toEqual([
+      { did: '0225550100', name: 'Sales line', calls: 2, answered: 1 },
+      { did: '0225550199', name: null, calls: 1, answered: 1 },
+    ]);
+  });
+
   test('one row per day, no gaps; internal and per-person counts; the hourly series sums to it', async () => {
     settings();
     mocked(callLog).mockResolvedValue([
@@ -578,6 +736,20 @@ describe('drilldown', () => {
     expect(unknown.total).toBe(0);
   });
 
+  test('several statuses, comma-separated; queue / direct', async () => {
+    mocked(callLog).mockResolvedValue([
+      call({ linkedid: 'a' }),
+      call({ linkedid: 'd', status: 'DROPPED' }),
+      call({ linkedid: 'm', status: 'MISSED', app: 'direct', dst: '201' }),
+      call({ linkedid: 'o', status: 'ANSWERED', call_type: 'OUT', app: 'direct', dst: '0100' }),
+    ]);
+    const ids = async (o: A.DrilldownOptions) =>
+      (await A.computeDrilldown('2026-10-05', '2026-10-05', o)).calls.map((c: { linkedid: string }) => c.linkedid).sort();
+    expect(await ids({ dispositionFilter: 'ANSWERED,DROPPED', direction: 'IN' })).toEqual(['a', 'd']);
+    expect(await ids({ appFilter: 'queue' })).toEqual(['a', 'd']);
+    expect(await ids({ appFilter: 'direct' })).toEqual(['m']);
+  });
+
   test('filter values: statuses, retired spellings and raw CDR dispositions', () => {
     expect(A.drilldownStatusFilter('no answer')).toBe('UNANSWERED');
     expect(A.drilldownStatusFilter('NO_ANSWER')).toBe('UNANSWERED');
@@ -646,6 +818,64 @@ describe('one agent\'s calls', () => {
     ]);
     expect(out.status_counts).toEqual({ ANSWERED: 2, UNANSWERED: 1, MISSED: 1 });
     expect(out.calls[0].calldate).toBe('2026-10-19T10:04:00');
+  });
+
+  test('an inbound call the agent did not talk on is Missed, whatever it ended as (as Agent Performance counts)', async () => {
+    const row = (over: Record<string, unknown>) => ({ calldate: dt('2026-10-19 10:00:00'), src: '0100', dst: '1012', duration: 20, talk: 0, extension: '1012', call_type: 'IN', app: 'direct', linkedid: String(Math.random()), ...over });
+    mocked(callLog).mockResolvedValue([
+      row({ status: 'UNANSWERED' }),
+      row({ status: 'BUSY' }),
+      row({ status: 'ANSWERED', talk: 30 }),
+    ]);
+    const out = await A.computeAgentCalls('1012', '2026-10-01', '2026-10-21');
+    const inb = (out.directions as A.AgentDirectionSummary[]).find((d) => d.direction === 'IN');
+    expect(inb).toMatchObject({ calls: 3, answered: 1, missed: 2, not_connected: 0 });
+    // Each row keeps its exact outcome.
+    expect(out.status_counts).toEqual({ UNANSWERED: 1, BUSY: 1, ANSWERED: 1 });
+  });
+
+  test('own view: a call a colleague took after it rang them is neither listed nor counted', async () => {
+    const dbm = jest.requireMock('../src/db/db-manager');
+    // L3: 1012 answered, then transferred to 1016 (credited to 1016).
+    dbm.linkedidsWithExtensions.mockResolvedValueOnce(new Set(['L3'])).mockResolvedValueOnce(new Set(['L3']));
+    const rows = [
+      row({ linkedid: 'L1', call_type: 'IN', app: 'queue', dst: '800', extension: '1015', status: 'ANSWERED', talk: 40 }),
+      row({ linkedid: 'L2', call_type: 'IN', app: 'queue', dst: '800', extension: null, status: 'ABANDONED' }),
+      row({ linkedid: 'L3', call_type: 'IN', app: 'queue', dst: '800', extension: '1016', status: 'ANSWERED', talk: 30 }),
+    ];
+    mocked(callLog).mockResolvedValue(rows);
+    A.clearAgentCallsCache();
+    const own = await A.computeAgentCalls('1012', '2026-10-01', '2026-10-21', { own: true });
+    expect(own.calls.map((c: { linkedid: string; agent_status: string; is_handled: boolean }) => [c.linkedid, c.agent_status, c.is_handled])).toEqual([
+      ['L2', 'MISSED', false],
+      ['L3', 'ANSWERED', true],
+    ]);
+    expect((own.directions as A.AgentDirectionSummary[]).find((d) => d.direction === 'IN')).toMatchObject({ calls: 2, answered: 1, missed: 1 });
+    // Their supervisor still sees the ring a colleague took, as a Missed.
+    A.clearAgentCallsCache();
+    const sup = await A.computeAgentCalls('1012', '2026-10-01', '2026-10-21');
+    expect(sup.total).toBe(3);
+    expect(dbm.linkedidsWithExtensions).toHaveBeenLastCalledWith(['L1', 'L2', 'L3'], ['1012'], { answered: true });
+  });
+
+  test("an agent's own card counts as their own list: a ring nobody answered is theirs, a colleague's answer is not", async () => {
+    settings();
+    const dbm = jest.requireMock('../src/db/db-manager');
+    dbm.linkedidsWithExtensions.mockResolvedValueOnce(new Set());
+    mocked(callLog).mockResolvedValue([
+      // Ring-all, nobody answered; the queue rang 1015 last, so the call is credited to 1015.
+      row({ linkedid: 'M1', call_type: 'IN', app: 'queue', dst: '800', extension: '1015', status: 'MISSED' }),
+      // A colleague answered.
+      row({ linkedid: 'M2', call_type: 'IN', app: 'queue', dst: '800', extension: '1016', status: 'ANSWERED', talk: 50 }),
+      row({ linkedid: 'M3', call_type: 'IN', app: 'queue', dst: '800', extension: '1012', status: 'ANSWERED', talk: 30 }),
+      row({ linkedid: 'M4', call_type: 'OUT', extension: '1012', status: 'ANSWERED', talk: 10 }),
+    ]);
+    A.clearAgentCallsCache();
+    const st = await A.computeOwnExtensionStats('1012', '2026-10-19', '2026-10-19');
+    expect(st).toMatchObject({
+      extension: '1012', total_calls: 3, inbound_calls: 2, inbound_answered: 1, missed_calls: 1,
+      outbound_calls: 1, outbound_answered: 1, internal_calls: 0, talk_secs: 40, aht_secs: 20,
+    });
   });
 
   test('direction and status filter the list, never the summary', async () => {
@@ -742,7 +972,7 @@ describe('adherence sessions', () => {
     const other = r.agents.find((a: { agent: string }) => a.agent === '202');
     // Still open in the database, but the day rolled over since: the shift boundary ended
     // that day's session, so it reads as logged out at the end of the window.
-    expect(other).toMatchObject({ logged_in: false, logout: '2026-10-05T23:59:59', name: '', sessions: 1 });
+    expect(other).toMatchObject({ logged_in: false, logout: '2026-10-05T23:59:59', name: 'Omar Hassan', sessions: 1 });
     expect(r.reasons).toHaveLength(2);
     expect(mocked(pool.query).mock.calls.find((c) => String(c[0]).includes('agent_activity'))![1]).toEqual([
       '2026-10-05 23:59:59', '2026-10-05 00:00:00', '201', '202',

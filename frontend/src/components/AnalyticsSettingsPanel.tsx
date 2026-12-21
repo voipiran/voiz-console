@@ -3,9 +3,10 @@ import { useTranslation } from 'react-i18next';
 import { Save, Loader2, Plus, Trash2 } from 'lucide-react';
 import { fetchWithAuth } from '../auth';
 import { messageFrom } from '../lib/api';
-import { Alert, Card, Dropdown, FormField, FormRow, FormSection, Loading } from './ui';
+import { Alert, Card, Dropdown, FormField, FormRow, FormSection, Loading, Toggle, Table } from './ui';
 import type { SectionCard } from './SettingsPanel';
 import type { AnalyticsSettings } from '../types';
+import { resetCountInternal } from './analyticsUtils';
 
 export interface AnalyticsSettingsPanelProps {
   /** The section's Card header, from Settings. */
@@ -41,6 +42,7 @@ export function AnalyticsSettingsPanel({ card, onSaved }: AnalyticsSettingsPanel
     fcr_window_days: 7,
     short_abandon_secs: 5,
     callback_window_hours: 24,
+    count_internal_calls: false,
   });
   // The overrides as loaded, so a save can tell the server which ones were removed.
   const [savedThresholds, setSavedThresholds] = useState<Record<string, number>>({});
@@ -98,6 +100,7 @@ export function AnalyticsSettingsPanel({ card, onSaved }: AnalyticsSettingsPanel
           fcr_window_days: settings.fcr_window_days,
           short_abandon_secs: settings.short_abandon_secs,
           callback_window_hours: settings.callback_window_hours,
+          count_internal_calls: settings.count_internal_calls === true,
         }),
       });
       if (!resp.ok) {
@@ -105,6 +108,7 @@ export function AnalyticsSettingsPanel({ card, onSaved }: AnalyticsSettingsPanel
         throw new Error(messageFrom(body, t('analytics.settings.saveFailed', 'Failed to save')));
       }
       setSavedThresholds(settings.sla_thresholds);
+      resetCountInternal(); // the screens read the new value on their next load
       onSaved?.(settings);
       setMessage({ type: 'success', text: t('analytics.settings.saved') });
       setTimeout(() => setMessage(null), 2500);
@@ -149,42 +153,37 @@ export function AnalyticsSettingsPanel({ card, onSaved }: AnalyticsSettingsPanel
         </FormRow>
         <p className="u-text-sm u-fg-muted u-mb-3">{t('analytics.settings.slaPerQueue')}</p>
         {overrides.length > 0 && (
-          <div className="an-table-wrap u-mb-3">
-            <table className="an-table">
-              <thead>
-                <tr>
-                  <th>{t('fields.queue', 'Queue')}</th>
-                  <th>{t('analytics.settings.slaOverride', 'Threshold')} ({seconds})</th>
-                  <th aria-label={t('common.actions', 'Actions')} />
-                </tr>
-              </thead>
-              <tbody>
-                {overrides.map(([ext, secs]) => (
-                  <tr key={ext}>
-                    <td>{queueLabel(ext)}</td>
-                    <td>
-                      <input
-                        type="number"
-                        className="form-input"
-                        min={RANGE.sla[0]}
-                        max={RANGE.sla[1]}
-                        value={secs}
-                        aria-label={`${t('analytics.settings.slaOverride', 'Threshold')} ${queueLabel(ext)}`}
-                        onChange={e => setOverride(ext, intIn(e.target.value, RANGE.sla))}
-                      />
-                    </td>
-                    <td className="an-col-fit">
-                      <button type="button" className="btn btn-ghost btn-danger btn-sm btn-icon"
-                        onClick={() => setOverride(ext, null)}
-                        title={t('analytics.settings.slaRemove', 'Use the default')}
-                        aria-label={`${t('analytics.settings.slaRemove', 'Use the default')} ${queueLabel(ext)}`}>
-                        <Trash2 size={14} />
-                      </button>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+          <div className="u-mb-3">
+            <Table
+              framed
+              caption={t('analytics.settings.slaPerQueue')}
+              rows={overrides}
+              rowKey={([ext]) => ext}
+              columns={[
+                { key: 'queue', header: t('fields.queue', 'Queue'), primary: true, cell: ([ext]) => queueLabel(ext) },
+                { key: 'secs', header: `${t('analytics.settings.slaOverride', 'Threshold')} (${seconds})`,
+                  cell: ([ext, secs]) => (
+                    <input
+                      type="number"
+                      className="form-input"
+                      min={RANGE.sla[0]}
+                      max={RANGE.sla[1]}
+                      value={secs}
+                      aria-label={`${t('analytics.settings.slaOverride', 'Threshold')} ${queueLabel(ext)}`}
+                      onChange={e => setOverride(ext, intIn(e.target.value, RANGE.sla))}
+                    />
+                  ) },
+                { key: 'actions', header: t('common.actions', 'Actions'), align: 'end', width: '1%',
+                  cell: ([ext]) => (
+                    <button type="button" className="btn btn-ghost btn-danger btn-sm btn-icon"
+                      onClick={() => setOverride(ext, null)}
+                      title={t('analytics.settings.slaRemove', 'Use the default')}
+                      aria-label={`${t('analytics.settings.slaRemove', 'Use the default')} ${queueLabel(ext)}`}>
+                      <Trash2 size={14} />
+                    </button>
+                  ) },
+              ]}
+            />
           </div>
         )}
         {addable.length > 0 && (
@@ -244,6 +243,17 @@ export function AnalyticsSettingsPanel({ card, onSaved }: AnalyticsSettingsPanel
               onChange={e => setSettings(s => ({ ...s, short_abandon_secs: intIn(e.target.value, RANGE.shortAbandon) }))}
             />
           </FormField>
+        </FormRow>
+      </FormSection>
+
+      <FormSection title={t('analytics.settings.countingTitle', 'What the reports count')}>
+        <FormRow single>
+          <Toggle
+            checked={settings.count_internal_calls === true}
+            onChange={v => setSettings(s => ({ ...s, count_internal_calls: v }))}
+            label={t('analytics.settings.countInternal', 'Count internal calls')}
+            description={t('analytics.settings.countInternalHint', 'Calls between extensions. Off: they leave every report and chart, and the Internal figures are hidden. Call History still lists them.')}
+          />
         </FormRow>
       </FormSection>
 

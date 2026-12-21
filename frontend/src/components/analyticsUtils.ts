@@ -10,6 +10,9 @@ import { fetchWithAuth } from '../auth';
 export interface DateRange {
   from: string;
   to: string;
+  /** The preset this range was picked from. Set, the range follows the calendar: "Today"
+   *  picked yesterday becomes today's date after midnight (see useRollingDateRange). */
+  preset?: QuickSelect;
 }
 
 export type QuickSelect = 'today' | 'yesterday' | '7d' | '30d' | 'month' | 'custom';
@@ -30,6 +33,12 @@ export function todayStr(offsetDays = 0): string {
   return toISO(d);
 }
 
+/** A YYYY-MM-DD date moved by `days` (local calendar days). */
+export function addDays(ymd: string, days: number): string {
+  const [y, m, d] = ymd.split('-').map(Number);
+  return toISO(new Date(y, m - 1, d + days));
+}
+
 export function quickRanges(): Record<QuickSelect, DateRange> {
   const now = new Date();
   const today = toISO(now);
@@ -45,6 +54,38 @@ export function quickRanges(): Record<QuickSelect, DateRange> {
     month:     { from: monthStart, to: today },
     custom:    { from: d30,       to: today },
   };
+}
+
+/**
+ * The range `r` stands for now: a preset range re-resolved against today's date (the same
+ * object when nothing changed, so effects keyed on it do not re-run), a custom range as is.
+ */
+export function rollDateRange(r: DateRange): DateRange {
+  if (!r.preset || r.preset === 'custom') return r;
+  const fresh = quickRanges()[r.preset];
+  return fresh.from === r.from && fresh.to === r.to ? r : { ...fresh, preset: r.preset };
+}
+
+/**
+ * A date-range state whose preset follows the calendar. A tab opened yesterday on "Today"
+ * kept asking for yesterday's calls; now the range is re-resolved every minute and whenever
+ * the tab comes back into view, so after midnight "Today" is today.
+ */
+export function useRollingDateRange(initial: Exclude<QuickSelect, 'custom'>): [DateRange, (r: DateRange) => void] {
+  const [range, setRange] = useState<DateRange>(() => ({ ...quickRanges()[initial], preset: initial }));
+  useEffect(() => {
+    const roll = () => setRange(rollDateRange);
+    const onVisible = () => { if (document.visibilityState === 'visible') roll(); };
+    const id = window.setInterval(roll, 60_000);
+    window.addEventListener('focus', roll);
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      window.clearInterval(id);
+      window.removeEventListener('focus', roll);
+      document.removeEventListener('visibilitychange', onVisible);
+    };
+  }, []);
+  return [range, setRange];
 }
 
 export function matchQuick(range: DateRange): QuickSelect | null {
@@ -244,3 +285,31 @@ export function useAnalyticsFetch<T>(
 
   return { data, loading, error };
 }
+
+/** Cached for the page's life: GET /api/analytics/display-settings, asked once. */
+let countInternalPromise: Promise<boolean> | null = null;
+
+/**
+ * Settings -> Analytics "Count internal calls". Off, the reports leave extension-to-extension
+ * calls out, so the screens hide their Internal series and columns too. Off (the default) while unknown.
+ */
+export function useCountInternal(): boolean {
+  const [on, setOn] = useState(false);
+  useEffect(() => {
+    if (!countInternalPromise) {
+      countInternalPromise = analyticsGet<{ count_internal_calls?: boolean }>('/api/analytics/display-settings')
+        .then((d) => d.count_internal_calls === true)
+        .catch(() => { countInternalPromise = null; return false; });
+    }
+    let live = true;
+    countInternalPromise.then((v) => { if (live) setOn(v); });
+    return () => { live = false; };
+  }, []);
+  return on;
+}
+
+/** Forget the cached setting (Settings saved a new value). */
+export function resetCountInternal(): void {
+  countInternalPromise = null;
+}
+

@@ -14,6 +14,7 @@ import { broadcastStateNow } from '../../core/event-bridge';
 import { getLogger } from '../../core/logger';
 import { truthy } from '../../core/py';
 import { runtime } from '../../core/runtime';
+import { canControlExtension } from '../../core/scope';
 import type { Principal } from '../../core/security';
 import * as dbm from '../../db/db-manager';
 import {
@@ -29,7 +30,9 @@ import {
   shiftResetMinutes,
   WRAPUP_MAX_SECS_MAX,
   WRAPUP_MAX_SECS_MIN,
+  WRAPUP_ENABLED_SETTING,
   WRAPUP_MAX_SETTING,
+  wrapupEnabled,
   wrapupMaxSecs,
   type AgentStateManager,
 } from '../../services/agent-state';
@@ -41,7 +44,32 @@ const log = getLogger('api.routes.agents');
 
 export const DndBody = v.model({ enabled: v.bool() });
 export const AgentStatusBody = v.model({ ready: v.bool().default(true), reason_code: v.str().nullish() });
-export const WrapUpConfigBody = v.model({ max_secs: v.int().default(DEFAULT_WRAPUP_MAX_SECS) });
+export const WrapUpConfigBody = v.model({
+  max_secs: v.int().default(DEFAULT_WRAPUP_MAX_SECS),
+  /** Wrap-up on/off; left out = unchanged (older clients send max_secs only). */
+  is_enabled: v.bool().nullish(),
+});
+
+/** GET / POST /api/agents/wrapup-config. */
+export interface WrapupConfigOut {
+  /** Wrap-up at all. false = an agent is Ready again the moment a call ends. */
+  is_enabled: boolean;
+  /** Most seconds in wrap-up before the agent is returned to Ready; 0 = until they finish. */
+  max_secs: number;
+  min_secs: number;
+  max_secs_limit: number;
+  /** POST only: what was saved, in words. */
+  message?: string;
+}
+
+async function wrapupConfig(): Promise<WrapupConfigOut> {
+  return {
+    is_enabled: await wrapupEnabled(),
+    max_secs: await wrapupMaxSecs(),
+    min_secs: WRAPUP_MAX_SECS_MIN,
+    max_secs_limit: WRAPUP_MAX_SECS_MAX,
+  };
+}
 export const ShiftResetBody = v.model({ time: v.str().default(DEFAULT_SHIFT_RESET_TIME) });
 
 function isDict(x: unknown): x is Record<string, unknown> {
@@ -60,23 +88,14 @@ function requireAgentState(): AgentStateManager {
   return runtime.agentState;
 }
 
-/** Queues the user logs into: the extension's group queues, else the account's groups. */
-async function loginQueues(user: Principal, ext: string): Promise<string[]> {
-  let queues = await dbm.getAgentLoginQueues(ext);
-  if (!queues.length && user.id !== null) {
-    const [, accountQueues] = await dbm.getUserAgentsAndQueues(user.id);
-    queues = accountQueues;
-  }
-  return queues.map(String).filter(Boolean);
+/** Queues the user logs into: the current queues of their extension's group. */
+async function loginQueues(_user: Principal, ext: string): Promise<string[]> {
+  return (await dbm.getAgentLoginQueues(ext)).map(String).filter(Boolean);
 }
 
-/** R38/R39 rule: admin any; agent own; supervisor own + their scope. */
+/** R38/R39 rule: admin any; agent own; supervisor own + what they may control. */
 function mayChangeExtension(user: Principal, ext: string): boolean {
-  if (user.role === 'admin') return true;
-  const own = user.extension ? String(user.extension) : '';
-  if (user.role === 'agent') return !!own && own === ext;
-  if (own && own === ext) return true;
-  return (user.allowed_agent_extensions || []).map(String).includes(ext);
+  return canControlExtension(user, ext);
 }
 
 @Controller()
@@ -270,26 +289,40 @@ export class AgentsController {
   // ---------------------------------------------------------------------------
   @Get('/api/agents/wrapup-config')
   @Auth('user')
-  async getWrapupConfig() {
-    return { max_secs: await wrapupMaxSecs(), min_secs: WRAPUP_MAX_SECS_MIN, max_secs_limit: WRAPUP_MAX_SECS_MAX };
+  async getWrapupConfig(): Promise<WrapupConfigOut> {
+    return wrapupConfig();
   }
 
-  /** Seconds in wrap-up before auto-Ready (0 = never). Applies from the next completed call. */
+  /**
+   * Turn wrap-up on or off and set its auto-release (0 = until the agent finishes). Both are
+   * read per call, so they apply from the next completed call. Switching wrap-up off also ends
+   * every wrap-up in progress (with no limit an agent would sit in one until they noticed).
+   */
   @Post('/api/agents/wrapup-config')
   @Auth('admin')
-  async setWrapupConfig(@Req() req: Request) {
+  async setWrapupConfig(@Req() req: Request): Promise<WrapupConfigOut> {
     const body = parseBody(WrapUpConfigBody, req.body);
     const secs = clampWrapupMaxSecs(body.max_secs);
-    if (!(await dbm.setSetting(WRAPUP_MAX_SETTING, String(secs)))) throw new HttpError(500, 'Failed to save the wrap-up setting');
-    setRedactedAuditDetail(req, { [WRAPUP_MAX_SETTING]: secs });
-    return {
-      max_secs: secs,
-      min_secs: WRAPUP_MAX_SECS_MIN,
-      max_secs_limit: WRAPUP_MAX_SECS_MAX,
-      message: secs === 0
-        ? 'Wrap-up auto-release disabled — agents stay in wrap-up until they finish it.'
-        : `Wrap-up max set to ${secs}s. Applies from the next completed call.`,
-    };
+    const previous = await wrapupConfig();
+    const enabled = body.is_enabled ?? previous.is_enabled;
+    if (!(await dbm.setSetting(WRAPUP_MAX_SETTING, String(secs)))
+      || !(await dbm.setSetting(WRAPUP_ENABLED_SETTING, enabled ? '1' : '0'))) {
+      throw new HttpError(500, 'Failed to save the wrap-up setting');
+    }
+    setRedactedAuditDetail(req, { [WRAPUP_MAX_SETTING]: secs, [WRAPUP_ENABLED_SETTING]: enabled });
+    let released = 0;
+    if (!enabled && previous.is_enabled && runtime.agentState) released = await runtime.agentState.finishAllWrapups('settings');
+    let message: string;
+    if (!enabled) {
+      message = released
+        ? `Wrap-up turned off — ${released} agent(s) in wrap-up are Ready again. Agents go straight to Ready after every call.`
+        : 'Wrap-up turned off — agents go straight to Ready after every call.';
+    } else if (secs === 0) {
+      message = 'Wrap-up on with no time limit — agents stay in wrap-up until they finish it.';
+    } else {
+      message = `Wrap-up on, up to ${secs}s. Applies from the next completed call.`;
+    }
+    return { ...(await wrapupConfig()), message };
   }
 
   @Get('/api/agents/shift-reset')

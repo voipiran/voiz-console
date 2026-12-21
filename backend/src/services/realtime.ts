@@ -18,6 +18,7 @@ import { RegistrationTracker } from './registration';
 import { AgentStateManager } from './agent-state';
 import { AMIExtensionsMonitor, logStartupSummary } from './ami';
 import { startBackgroundJobs, stopBackgroundJobs } from './background';
+import { reloadTrunks } from './extensions-sync';
 import * as sipPush from './sip-push';
 
 const log = getLogger('services.realtime');
@@ -52,6 +53,9 @@ export async function startRealtime(opts: StartRealtimeOptions = {}): Promise<bo
   // In shadow mode the monitor still connects: core/shadow.ts lets only read-only AMI
   // actions through, so a side-by-side instance sees live state without acting on it.
   startBackgroundJobs();
+  // The trunk list first: Call History and the live view both read it, and Call History
+  // works even when AMI never answers.
+  await reloadTrunks();
 
   let connected = false;
   for (let attempt = 1; attempt <= attempts; attempt++) {
@@ -124,8 +128,16 @@ export async function startRealtime(opts: StartRealtimeOptions = {}): Promise<bo
   } catch (e) {
     log.warning('Reachability hydrate failed: %s', e);
   }
-  monitor.registerEventCallback((ev) => agentState.handleAmiEvent(ev));
-  monitor.registerEventCallback((ev) => registration.handleAmiEvent(ev));
+  // Presence writes to the database on call events: off the AMI pipeline, so a stalled write
+  // never holds the call tracker (and the live cards) behind it. One queue for both keeps
+  // their order relative to each other as it was; each re-reads the monitor's current state.
+  monitor.registerEventCallback(
+    async (ev) => {
+      await agentState.handleAmiEvent(ev);
+      await registration.handleAmiEvent(ev);
+    },
+    { detached: true },
+  );
   try {
     await agentState.hydrate();
   } catch (e) {

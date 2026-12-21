@@ -18,6 +18,7 @@ import { EnvelopeExceptionFilter } from './api/respond';
 import { AuthGuard, RoutePolicyCheck } from './api/routing';
 import { AuditController } from './api/routes/audit.controller';
 import { AuthController } from './api/routes/auth.controller';
+import { BrandingController } from './api/routes/branding.controller';
 import { SpaController } from './api/routes/spa.controller';
 import { SystemController } from './api/routes/system.controller';
 import { SoftphoneController } from './api/routes/softphone.controller';
@@ -34,6 +35,7 @@ import { CrmController } from './api/routes/crm.controller';
 import { CallHistoryController } from './api/routes/call-history.controller';
 import { SettingsController } from './api/routes/settings.controller';
 import { AnalyticsController } from './api/routes/analytics.controller';
+import { ReportsController } from './api/routes/reports.controller';
 import { FirewallController } from './api/routes/firewall.controller';
 import { shutdown, startup } from './core/lifespan';
 
@@ -55,6 +57,7 @@ export class LifespanService implements OnApplicationBootstrap, BeforeApplicatio
 /** Controllers in registration order (first match wins). */
 export const CONTROLLERS = [
   AuthController,
+  BrandingController,
   SoftphoneController,
   PushController,
   LogsController,
@@ -70,6 +73,7 @@ export const CONTROLLERS = [
   CallHistoryController,
   SettingsController, // after Softphone/Users/Groups/Agents/Live/Pbx: its /api/settings/:key would shadow /api/settings/users|agents|groups|queues
   AnalyticsController,
+  ReportsController,
   FirewallController,
   SystemController,
   SpaController, // last: the GET catch-all

@@ -8,6 +8,9 @@ import { useWebPhone } from './hooks/useWebPhone';
 import { WebPhoneProvider } from './contexts/WebPhoneContext';
 import { AgentPresenceProvider } from './contexts/AgentPresenceContext';
 import { CallOutcomeProvider, type CallOutcome } from './contexts/CallOutcomeContext';
+import { useBranding } from './contexts/BrandingContext';
+import { BrandMark } from './components/BrandMark';
+import { cachedBranding } from './lib/branding';
 import { getToken, setUser, getUser, fetchWithAuth, type User as AuthUser } from './auth';
 import { rlog } from './lib/remoteLog';
 import { subscribeWebPush } from './lib/webPush';
@@ -32,7 +35,6 @@ import {
   PhoneCall,
   User,
   Users,
-  Radio,
   LayoutDashboard,
   Wifi,
   WifiOff,
@@ -64,7 +66,7 @@ import { Badge, EmptyState, Tabs } from './components/ui';
 import { CallStatusBadge } from './components/CallStatusBadge';
 import { callStatusLabel, isCallStatus } from './components/callStatus';
 import { memberExtension } from './components/queueMemberState';
-import { quickRanges, type DateRange } from './components/analyticsUtils';
+import { useRollingDateRange } from './components/analyticsUtils';
 import type { CallNotification } from './types';
 
 type TabType = 'dashboard' | 'extensions' | 'calls' | 'queues' | 'call-log' | 'contacts' | 'groups' | 'users' | 'analytics' | 'recordings' | 'logs' | 'settings' | 'profile';
@@ -113,7 +115,14 @@ export interface PendingUserFormSnapshot {
   extension: string;
   role: 'admin' | 'supervisor' | 'agent';
   monitor_modes: string[];
+  /** A supervisor's group assignments. */
   group_ids: string[];
+  /** A supervisor's direct queue / extension assignments, and the ones that are view only (`type:key`). */
+  queue_keys?: string[];
+  ext_keys?: string[];
+  view_only?: string[];
+  /** An agent's team ('' = no group). */
+  group_id?: string;
 }
 
 type AppProps = { onLogout: () => void };
@@ -131,6 +140,7 @@ interface NavGroup { key: string; label: string; items: NavItem[] }
 
 function App({ onLogout }: AppProps) {
   const { t } = useTranslation();
+  const brand = useBranding();
   const token = getToken();
   const webPhone = useWebPhone();
   const { connect, disconnect, canConnect, isConnected, configLoading, incomingCall, hasActiveCall } = webPhone;
@@ -267,8 +277,12 @@ function App({ onLogout }: AppProps) {
     mq.addEventListener('change', onChange);
     return () => mq.removeEventListener('change', onChange);
   }, []);
-  const [dateRange, setDateRange] = useState<DateRange>(() => quickRanges()['30d']);
-  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [dateRange, setDateRange] = useRollingDateRange('30d');
+  // A tablet starts on the collapsed rail: the full sidebar took a quarter of an 820px screen
+  // and pushed wide tables out of view. The button still expands it.
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(
+    () => typeof window !== 'undefined' && window.matchMedia('(min-width: 769px) and (max-width: 1199px)').matches,
+  );
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [floatingPhoneOpen, setFloatingPhoneOpen] = useState(false);
   /** User form preserved when switching to Groups to create a new group (no API call). */
@@ -464,7 +478,9 @@ function App({ onLogout }: AppProps) {
     // (browsers won't autoplay looping audio in the background).
     const options: NotificationOptions & { vibrate?: number[] } = {
       body,
-      icon: '/favicon.svg',
+      // The brand logo (Settings -> Branding), read from the cache applyBranding keeps
+      // current, so this ringing effect does not re-run when the branding changes.
+      icon: cachedBranding().logo_url || '/favicon.svg',
       tag: 'opdesk-incoming-call',
       requireInteraction: true,
       vibrate: [300, 150, 300, 150, 300],
@@ -571,7 +587,7 @@ function App({ onLogout }: AppProps) {
   // redirect away from other tabs.
   const userRole = getUser()?.role;
   useEffect(() => {
-    if (userRole === 'agent' && !['dashboard', 'extensions', 'calls', 'queues', 'call-log', 'contacts', 'profile'].includes(activeTab)) {
+    if (userRole === 'agent' && !['dashboard', 'extensions', 'calls', 'queues', 'call-log', 'contacts', 'profile', 'analytics'].includes(activeTab)) {
       navigate(`/${DEFAULT_TAB}`, { replace: true });
       return;
     }
@@ -660,7 +676,8 @@ function App({ onLogout }: AppProps) {
       { tab: 'contacts', label: t('nav.contacts', 'Contacts'), Icon: BookUser },
     ] },
     { key: 'reports', label: t('nav.group.reports', 'Reports'), items: [
-      !isAgentRole && { tab: 'analytics', label: t('nav.analytics'), Icon: BarChart3 },
+      // Agents get their own figures (My Performance) under the same item.
+      { tab: 'analytics', label: isAgentRole ? t('nav.myPerformance', 'My Performance') : t('nav.analytics'), Icon: BarChart3 },
     ] },
     { key: 'admin', label: t('nav.admin', 'Admin'), items: [
       (isAdminRole || role === 'supervisor') && { tab: 'users', also: isAdminRole ? ['groups'] : [], label: t('nav.teams', 'Teams'), Icon: Users },
@@ -716,10 +733,10 @@ function App({ onLogout }: AppProps) {
           >
             {mobileNavOpen ? <X size={18} /> : <Menu size={18} />}
           </button>
-          <div className="header-logo"><Radio size={16} /></div>
+          <BrandMark className="header-logo" />
           <div>
-            <h1 className="header-title">{t('app.title')}</h1>
-            <p className="header-subtitle">{t('app.subtitle')}</p>
+            <h1 className="header-title">{brand.name}</h1>
+            <p className="header-subtitle">{brand.branding.tagline || t('app.subtitle')}</p>
           </div>
         </div>
 

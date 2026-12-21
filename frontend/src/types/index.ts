@@ -61,6 +61,8 @@ export interface Queue {
   name: string;
   members: Record<string, { status: string; paused: boolean; membername: string }>;
   calls_waiting: number;
+  /** The longest current wait in seconds (what an agent sees instead of the waiting callers). */
+  longest_wait_secs?: number;
   /** The queue's service-level target in seconds (analytics settings): a wait past it is late. */
   sla_secs?: number;
 }
@@ -91,12 +93,13 @@ export interface AgentStateInfo {
   extension: string;
   state: AgentState;
   reason_code: string | null;
-  /** ISO timestamp (with UTC offset) the state was entered, so a timer survives a reload. Null when offline. */
-  since: string | null;
-  /** Seconds in the current state at snapshot time. */
-  duration_secs: number;
-  linkedid: string | null;
-  queue: string | null;
+  /** ISO timestamp (with UTC offset) the state was entered, so a timer survives a reload. Null when
+   *  offline; absent for a colleague an agent sees as presence only. */
+  since?: string | null;
+  /** Seconds in the current state at snapshot time (absent: presence only). */
+  duration_secs?: number;
+  linkedid?: string | null;
+  queue?: string | null;
   /** False for a plain extension (no queues assigned). */
   is_agent?: boolean;
   /** In its queues right now (queue login is independent of availability). */
@@ -256,6 +259,9 @@ export interface CallLogRecord {
   disposition: string;
   status: string;
   QoS: string | null;
+  /** Each RTP leg's own figures (agent and carrier apart); empty for older calls, where QoS
+   *  (whichever leg hung up first) is all there is. */
+  qos_legs?: CallQosLeg[];
   // The answering agent's extension, and their name as the PBX knows it.
   extension: string | null;
   agent_name?: string | null;
@@ -274,9 +280,19 @@ export interface CallLogRecord {
   call_journey_count?: number | null;
   linkedid?: string | null;
   uniqueid?: string | null;
+  /** The number the caller dialled (inbound), when the CDR records it. */
+  did?: string | null;
+  /** The trunk the call came in or went out on. */
+  trunk?: string | null;
+  /** The Q.850 hangup cause CEL recorded for the far end. */
+  hangup_cause?: string | null;
   // Supervision (listen/whisper/barge). `is_supervision` marks the standalone ChanSpy
   // row (hidden by default in the UI); `supervision_count` marks a normal call that
   // was monitored (its journey carries the LISTEN/WHISPER/BARGE events).
+  /** A shared queue's call another team answered: counted, but caller, agent and recording withheld. */
+  masked?: boolean;
+  /** A call the viewer's extension only rang on and someone outside their scope answered: recording and QoS withheld. */
+  recording_hidden?: boolean;
   is_supervision?: boolean;
   supervision?: CallSupervisionInfo | null;
   supervision_count?: number | null;
@@ -313,18 +329,40 @@ export interface CallJourneyEvent {
   [key: string]: unknown;
 }
 
+/**
+ * One RTP leg's Asterisk RTPAUDIOQOS, stored per leg as it hangs up (backend call_leg_qos).
+ *   agent   = Asterisk <-> the agent's browser / app / desk phone
+ *   carrier = Asterisk <-> the trunk, i.e. the customer's side
+ */
+export interface CallQosLeg {
+  leg: 'agent' | 'carrier';
+  extension: string | null;
+  channel?: string | null;
+  qos: string;
+  codec?: string | null;
+  media_addr?: string | null;
+  signal_addr?: string | null;
+  connected_seconds?: number | null;
+}
+
 export interface QoSData {
-  // Parsed QoS metrics
-  rxJitter: number | null;
-  txJitter: number | null;
+  // Asterisk RTPAUDIOQOS, parsed by lib/asteriskQos.ts into explicit units.
+  // rx = audio Asterisk received, tx = audio Asterisk sent.
+  rxJitterMs: number | null;
+  txJitterMs: number | null;
   rxPackets: number | null;
   txPackets: number | null;
-  rxLoss: number | null;
-  txLoss: number | null;
+  rxLostPackets: number | null;
+  txLostPackets: number | null;
+  rxLossPct: number | null;
+  txLossPct: number | null;
+  /** Media Experience Score 0-100; null when Asterisk never measured it. */
   rxMes: number | null;
   txMes: number | null;
-  rtt: number | null;
+  rttMs: number | null;
   caller: string | null;
+  /** The call's codec, when the qos-handler saved one (Codec: in the userfield). */
+  codec: string | null;
   raw: string;
 }
 
@@ -480,6 +518,12 @@ export interface AgentKPIRow {
   aht_secs: number | null;
   sla_contribution_pct: number | null;
   daily_trend: number[];
+  /** Inbound calls that rang this agent and were not answered. */
+  missed_calls?: number;
+  /** Misses left out of the answer rate: rang while the agent was on another call, or for
+   *  under the Short-abandon setting. Still missed calls. */
+  missed_while_busy?: number;
+  missed_short?: number;
 }
 
 /** GET /api/analytics/agent-calls: one agent's calls by direction, and the list behind them. */
@@ -575,6 +619,8 @@ export interface AnalyticsSettings {
   fcr_window_days: number;
   short_abandon_secs: number;
   callback_window_hours: number;
+  /** Off: extension-to-extension calls leave every report (on unless an admin turned it off). */
+  count_internal_calls?: boolean;
 }
 
 
@@ -673,6 +719,8 @@ export interface ApiKey {
   created_at?: string | null;
   /** Present ONLY in the POST /api/api-keys response — the one-time plaintext (opd_…). */
   key?: string;
+  /** Data limit: the groups / queues / extensions the key may read. Empty = all data. */
+  grants?: { type: 'group' | 'queue' | 'extension'; key: string; can_control?: boolean }[];
 }
 
 // ---------------------------------------------------------------------------
@@ -710,4 +758,49 @@ export interface CallNotification {
   event_time: string;
   /** A call status (components/callStatus.ts); anything else passes through raw. */
   reason: string | null;
+}
+
+/** GET /api/analytics/trend by_did: inbound calls to one dialled number in the period. */
+export interface DidVolume {
+  did: string;
+  /** The inbound route's name in the PBX, when it has one. */
+  name: string | null;
+  calls: number;
+  answered: number;
+}
+
+
+/** GET /api/analytics/trend week_hour: calls by weekday (0 = Monday) x hour, per direction. */
+export interface WeekHourMatrices {
+  inbound: number[][];
+  inbound_answered: number[][];
+  outbound: number[][];
+  internal: number[][];
+}
+
+/** Who ended the answered calls of one direction. */
+export interface EndedByCounts { agent: number; customer: number; system: number; unknown: number }
+
+/** GET /api/analytics/call-mix: the period's calls by result, and who ended the answered ones. */
+export interface CallMixResponse {
+  period: { from: string; to: string };
+  total: number;
+  statuses: { status: string; total: number; inbound: number; outbound: number; internal: number }[];
+  ended_by: { inbound: EndedByCounts; outbound: EndedByCounts };
+}
+
+/** One extension's figures over a period: GET /api/analytics/extensions, and today's figures
+ *  on the Extensions page (GET /api/extensions/today-stats). */
+export interface ExtensionStats {
+  extension: string;
+  name: string;
+  total_calls: number;
+  inbound_calls: number;
+  inbound_answered: number;
+  missed_calls: number;
+  outbound_calls: number;
+  outbound_answered: number;
+  internal_calls: number;
+  talk_secs: number;
+  aht_secs: number | null;
 }

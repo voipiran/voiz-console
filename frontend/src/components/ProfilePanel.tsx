@@ -9,7 +9,7 @@ import { PasswordForm } from './ChangePasswordModal';
 import { MobileSetupBody } from './MobileSetupQR';
 import '../styles/account.css';
 
-const LANGUAGE_OPTIONS = ['en', 'ar', 'es', 'pt', 'uk'] as const;
+const LANGUAGE_OPTIONS = ['en', 'ar', 'es', 'pt', 'uk', 'fa'] as const;
 
 /**
  * My Profile — the current user's own account in one place: who they are, the UI
@@ -52,7 +52,7 @@ export function ProfilePanel() {
           <Card
             icon={Globe}
             title={t('language.select')}
-            description={t('profile.languageDesc', 'The language OpDesk is shown in on this browser.')}
+            description={t('profile.languageDesc', 'The language {{brand}} is shown in on this browser.')}
           >
             <Dropdown
               size="md"
@@ -67,7 +67,7 @@ export function ProfilePanel() {
           <Card
             icon={KeyRound}
             title={t('common.changePassword', 'Change password')}
-            description={t('profile.passwordDesc', 'The password you sign in to OpDesk with.')}
+            description={t('profile.passwordDesc', 'The password you sign in to {{brand}} with.')}
           >
             <PasswordForm sip={false} />
           </Card>

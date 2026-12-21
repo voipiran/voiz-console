@@ -31,6 +31,9 @@ import {
   getRecordingsFromDb,
   insertCallNotification,
   LimitValueError,
+  linkedidsWithExtensions,
+  ReportQueryTimeoutError,
+  resetSplitMaterializedCache,
   SEARCH_PUSHDOWN_MAX,
 } from '../src/db/manager/call-log';
 
@@ -52,7 +55,7 @@ const sharedPredicate = (sql: string): string => {
 describe('getCallLogFromDb', () => {
   it('keeps the outcome leg channel apart and takes the recording from any leg', async () => {
     await getCallLogFromDb({ dateFrom: '2026-10-01', dateTo: '2026-10-17', limit: 100 });
-    const [sql, params, target] = q.mock.calls[0];
+    const [sql, params, target] = q.mock.calls.at(-1)!;
     expect(target).toBe('cdr');
     expect(sql).toContain('last_leg.channel       AS last_channel');
     expect(sql).not.toMatch(/last_leg\.channel\s+AS channel\b/);
@@ -280,6 +283,7 @@ describe('recordings list', () => {
     const args = (pool.keysetPage as jest.Mock).mock.calls[0];
     expect(args[0]).toBe('cdr');
     expect(args[3][0]).toContain("recordingfile != ''");
+    expect(args[3][0]).toContain("disposition = 'ANSWERED'");
     expect(args[4]).toEqual(['%199%', '%199%', '%199%', '%199%']);
     expect(args[6]).toEqual(['calldate', 'uniqueid', 'sequence']);
     expect(args.slice(7)).toEqual([10, 'abc', true]);
@@ -293,5 +297,126 @@ describe('recordings list', () => {
     q1.mockResolvedValueOnce({ cnt: 4 });
     expect(await getRecordingsCountFromDb({ search: '199', dateFrom: '2026-10-01' })).toBe(4);
     expect(q1.mock.calls[0][1]).toEqual(['%199%', '%199%', '%199%', '%199%', '2026-10-01']);
+  });
+});
+
+describe('call-log read: split materialization off, time-capped', () => {
+  beforeEach(() => resetSplitMaterializedCache());
+
+  it('runs under SET STATEMENT where the server has split_materialized', async () => {
+    q1.mockResolvedValueOnce({ sw: 'index_merge=on,split_materialized=on' });
+    await getCallLogFromDb({ dateFrom: '2026-12-03' });
+    const sql = String(q.mock.calls.at(-1)![0]);
+    expect(sql.startsWith("SET STATEMENT optimizer_switch='split_materialized=off', max_statement_time=60 FOR ")).toBe(true);
+  });
+
+  it('runs bare on a server without it (MariaDB 5.5 on Issabel)', async () => {
+    q1.mockResolvedValueOnce({ sw: 'index_merge=on' });
+    await getCallLogFromDb({ dateFrom: '2026-12-03' });
+    expect(String(q.mock.calls.at(-1)![0]).startsWith('SET STATEMENT')).toBe(false);
+  });
+
+  it('a read cancelled at the cap is an error, not an empty list', async () => {
+    q1.mockResolvedValueOnce({ sw: 'split_materialized=on' });
+    q.mockRejectedValueOnce(Object.assign(new Error('Query execution was interrupted (max_statement_time exceeded)'), { errno: 1969 }));
+    await expect(getCallLogFromDb({ dateFrom: '2026-01-01' })).rejects.toBeInstanceOf(ReportQueryTimeoutError);
+  });
+});
+
+describe('supervisor scope: their queues too', () => {
+  it('a call that entered an allowed queue is in scope even when no agent took it', async () => {
+    await getCallLogFromDb({ dateFrom: '2026-12-01', allowedExtensions: ['201'], allowedQueues: ['800'] });
+    const [sql, params] = q.mock.calls.at(-1)!;
+    expect(String(sql)).toContain("dst IN (?) AND (lastapp = 'Queue' OR dcontext = 'ext-queues')");
+    expect(params).toContain('800');
+  });
+  it('queues alone still scope (a supervisor whose groups have queues but no agents)', async () => {
+    const rows = await getCallLogFromDb({ dateFrom: '2026-12-01', allowedExtensions: [], allowedQueues: ['801'] });
+    expect(Array.isArray(rows)).toBe(true);
+    expect(String(q.mock.calls.at(-1)![0])).toContain('dst IN (?)');
+  });
+  it('an agent (no queues) keeps the extension scope only', async () => {
+    await getCallLogFromDb({ dateFrom: '2026-12-01', allowedExtensions: ['201'], allowedQueues: [] });
+    expect(String(q.mock.calls.at(-1)![0])).not.toContain('dst IN (?)');
+  });
+});
+
+describe('exact Call ID / Unique ID', () => {
+  const q = pool.query as jest.Mock;
+  beforeEach(() => q.mockReset());
+
+  it('each id is its own exact scan, and together with a search only the calls all of them select stay', async () => {
+    q.mockImplementation(async (sql: string, params: unknown[]) => {
+      if (!sql.startsWith('SELECT DISTINCT linkedid FROM cdr')) return [];
+      if (sql.includes('linkedid = ?')) return [{ linkedid: 'L2' }];
+      if (sql.includes('uniqueid = ?')) return params.includes('1792247515.4') ? [{ linkedid: 'L2' }, { linkedid: 'L3' }] : [];
+      return [{ linkedid: 'L1' }, { linkedid: 'L2' }];
+    });
+    await getCallLogFromDb({ search: '0100', callId: 'L2', uniqueId: '1792247515.4', limit: 10 });
+    const scans = q.mock.calls.filter((c) => String(c[0]).startsWith('SELECT DISTINCT linkedid FROM cdr'));
+    expect(scans).toHaveLength(3);
+    expect(scans.some((c) => String(c[0]).includes('linkedid = ?') && c[1].includes('L2'))).toBe(true);
+    const list = q.mock.calls[q.mock.calls.length - 1];
+    expect(list[0].match(/linkedid IN \(\?\)/g)).toHaveLength(4);
+    expect(list[1].filter((v: unknown) => v === 'L2')).toHaveLength(4);
+    expect(list[1]).not.toContain('L1');
+  });
+
+  it('an id nothing matches reads no calls', async () => {
+    q.mockImplementation(async () => []);
+    expect(await getCallLogFromDb({ uniqueId: 'nope.1', limit: 10 })).toEqual([]);
+    expect(q.mock.calls.every((c) => !String(c[0]).includes('first_leg'))).toBe(true);
+  });
+});
+
+describe('linkedidsWithExtensions', () => {
+  beforeEach(() => q.mockReset());
+
+  it('answered: only legs someone picked up count (a missed queue ring does not)', async () => {
+    q.mockResolvedValueOnce([{ linkedid: 'L1' }]);
+    const out = await linkedidsWithExtensions(['L1', 'L2'], ['201'], { answered: true });
+    expect([...out]).toEqual(['L1']);
+    const [sql, params] = q.mock.calls[0];
+    expect(sql).toContain("AND disposition = 'ANSWERED'");
+    expect(params.slice(0, 2)).toEqual(['L1', 'L2']);
+  });
+
+  it('without answered any leg counts', async () => {
+    q.mockResolvedValueOnce([]);
+    await linkedidsWithExtensions(['L1'], ['201']);
+    expect(q.mock.calls[0][0]).not.toContain('disposition');
+  });
+
+  it('splits a long call list into statements a prepared statement can carry', async () => {
+    q.mockResolvedValue([]);
+    const ids = Array.from({ length: 4500 }, (_, i) => `L${i}`);
+    await linkedidsWithExtensions(ids, ['201'], { answered: true });
+    expect(q).toHaveBeenCalledTimes(3);
+    expect(q.mock.calls.map((c) => c[1].length - 3)).toEqual([2000, 2000, 500]);
+  });
+});
+
+describe('an agent\'s own history (handledOnly)', () => {
+  beforeEach(() => q.mockReset().mockResolvedValue([]));
+
+  it('keeps calls a leg of theirs answered, or nobody did; not one a colleague took', async () => {
+    await getCallLogFromDb({ dateFrom: '2026-12-01', dateTo: '2026-12-04', allowedExtensions: ['201'], handledOnly: true, limit: 10 });
+    const [sql, params] = q.mock.calls[q.mock.calls.length - 1];
+    expect(sql).toMatch(/first_leg\.linkedid IN \(SELECT linkedid FROM cdr WHERE \(.*\) AND disposition = 'ANSWERED'\) OR first_leg\.linkedid NOT IN \(SELECT linkedid FROM cdr WHERE calldate >= \? AND calldate < DATE_ADD\(\?, INTERVAL 2 DAY\) AND disposition = 'ANSWERED' AND dstchannel <> '' AND linkedid IS NOT NULL\)/s);
+    expect(params.filter((p: unknown) => p === '201').length).toBe(6); // any leg + answered leg: channel, dstchannel, src each
+    expect(params).toEqual(expect.arrayContaining(['2026-12-01', '2026-12-04']));
+  });
+
+  it('is off for everyone else', async () => {
+    await getCallLogFromDb({ dateFrom: '2026-12-01', dateTo: '2026-12-04', allowedExtensions: ['201'], limit: 10 });
+    const [sql] = q.mock.calls[q.mock.calls.length - 1];
+    expect(sql).not.toContain('NOT IN (SELECT linkedid');
+  });
+
+  it('the count uses the same predicate', async () => {
+    q1.mockReset().mockResolvedValue({ total: 0 });
+    await getCallLogCountFromDb({ dateFrom: '2026-12-01', dateTo: '2026-12-04', allowedExtensions: ['201'], handledOnly: true });
+    const [sql] = q1.mock.calls[q1.mock.calls.length - 1];
+    expect(sql).toContain("dstchannel <> '' AND linkedid IS NOT NULL");
   });
 });

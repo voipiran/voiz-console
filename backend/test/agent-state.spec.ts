@@ -21,6 +21,7 @@ const mockSavedBreaks: Record<string, string> = {};
 
 jest.mock('../src/db/db-manager', () => ({
   getAgentLoginQueues: jest.fn(async (ext: string) => mockLoginQueues[ext] ?? []),
+  getAgentLoginQueuesOrNull: jest.fn(async (ext: string) => mockLoginQueues[ext] ?? []),
   pauseReasonForNotReady: jest.fn(async (code: string) => {
     const r = mockReasons[code];
     return r && r.is_active && !r.is_system ? r : null;
@@ -423,6 +424,155 @@ describe('ACD calls', () => {
     expect(mgr.stateOf('101')).toBe('wrap_up');
   });
 
+  it('wrap-up switched off: a queue call ends Ready, and switching it off ends a wrap-up in progress', async () => {
+    const { mgr, online } = setup();
+    mockSettings.WRAPUP_MAX_SECS = '0';
+    await online('101');
+    await mgr.queueLogin('101');
+    await mgr.handleAmiEvent({ Event: 'AgentConnect', Queue: '800', Interface: 'PJSIP/101', Linkedid: '1.1' });
+    await mgr.handleAmiEvent({ Event: 'AgentComplete', Queue: '800', Interface: 'PJSIP/101', Linkedid: '1.1' });
+    expect(mgr.stateOf('101')).toBe('wrap_up');
+    // Off while 101 is in wrap-up: the settings save ends it.
+    mockSettings.WRAPUP_ENABLED = '0';
+    expect(await mgr.finishAllWrapups()).toBe(1);
+    expect(mgr.stateOf('101')).toBe('ready');
+    // The next queue call has no wrap-up at all.
+    await mgr.handleAmiEvent({ Event: 'AgentConnect', Queue: '800', Interface: 'PJSIP/101', Linkedid: '2.2' });
+    expect(mgr.stateOf('101')).toBe('on_call');
+    await mgr.handleAmiEvent({ Event: 'AgentComplete', Queue: '800', Interface: 'PJSIP/101', Linkedid: '2.2' });
+    expect(mgr.stateOf('101')).toBe('ready');
+    expect(mgr.wrapTimers.size).toBe(0);
+  });
+
+  // Asterisk sends AgentComplete when the queue's Local leg ends, a moment before the agent's
+  // phone leg hangs up: the device still reads as on the call when it arrives.
+  const queueCall = async (s: ReturnType<typeof setup>, linkedid: string) => {
+    await s.answer('101', linkedid);
+    await s.mgr.handleAmiEvent({ Event: 'AgentConnect', Queue: '800', Interface: 'Local/101@from-queue/n', Linkedid: linkedid });
+    expect(s.mgr.snapshot()['101']).toMatchObject({ state: 'on_call', linkedid, queue: '800' });
+  };
+  const complete = (s: ReturnType<typeof setup>, linkedid: string) =>
+    s.mgr.handleAmiEvent({ Event: 'AgentComplete', Queue: '800', Interface: 'Local/101@from-queue/n', Linkedid: linkedid, Reason: 'caller' });
+
+  it('wrap-up off: AgentComplete before the phone hangs up -> Available at that hang-up', async () => {
+    const s = setup();
+    mockSettings.WRAPUP_ENABLED = '0';
+    await s.online('101');
+    await s.mgr.queueLogin('101');
+    await queueCall(s, '4.4');
+    await complete(s, '4.4');
+    expect(s.mgr.stateOf('101')).toBe('on_call');
+    await s.hangup('101');
+    expect(s.mgr.stateOf('101')).toBe('ready');
+    // The next queue call works the same way.
+    await queueCall(s, '5.5');
+    await complete(s, '5.5');
+    await s.hangup('101');
+    expect(s.mgr.stateOf('101')).toBe('ready');
+  });
+
+  it('wrap-up off: the phone hangs up before AgentComplete -> Available at AgentComplete', async () => {
+    const s = setup();
+    mockSettings.WRAPUP_ENABLED = '0';
+    await s.online('101');
+    await s.mgr.queueLogin('101');
+    await queueCall(s, '4.4');
+    await s.hangup('101');
+    expect(s.mgr.stateOf('101')).toBe('on_call');
+    await complete(s, '4.4');
+    expect(s.mgr.stateOf('101')).toBe('ready');
+  });
+
+  it('wrap-up on: AgentComplete before the phone hangs up -> wrap-up, kept at that hang-up', async () => {
+    const s = setup();
+    mockSettings.WRAPUP_MAX_SECS = '0';
+    await s.online('101');
+    await s.mgr.queueLogin('101');
+    await queueCall(s, '4.4');
+    await complete(s, '4.4');
+    expect(s.mgr.snapshot()['101']).toMatchObject({ state: 'wrap_up', reason_code: '__WRAPUP' });
+    await s.hangup('101');
+    expect(s.mgr.snapshot()['101']).toMatchObject({ state: 'wrap_up', reason_code: '__WRAPUP' });
+  });
+
+  it('a sign-off due after the call lands at the phone hang-up when AgentComplete comes first', async () => {
+    const s = setup();
+    await s.online('101');
+    await s.mgr.queueLogin('101');
+    await queueCall(s, '3.3');
+    expect((await s.mgr.dailyReset()).sign_off_after_call).toEqual(['101']);
+    await complete(s, '3.3');
+    expect(s.mgr.stateOf('101')).toBe('on_call');
+    await s.hangup('101');
+    expect(s.mgr.snapshot()['101']).toMatchObject({ state: 'logged_out', signed_off: true });
+  });
+
+  // A transfer: the agent's phone leaves, the queue's Local leg for the agent stays up carrying
+  // the call to someone else, and AgentComplete comes only when that whole call ends.
+  const LEG = 'Local/101@from-queue-0000001a';
+  const transferAway = async (s: ReturnType<typeof setup>, linkedid: string) => {
+    s.monitor.linkedid2channels.set(linkedid, new Set(['PJSIP/7001-00000009', `${LEG};1`, `${LEG};2`, 'Local/102@from-internal-xfer-0000001b;1']));
+    await s.hangup('101');
+  };
+  const lateComplete = (s: ReturnType<typeof setup>, linkedid: string) =>
+    s.mgr.handleAmiEvent({ Event: 'AgentComplete', Queue: '800', Interface: 'Local/101@from-queue/n', DestChannel: `${LEG};1`, Linkedid: linkedid, Reason: 'agent' });
+
+  it('wrap-up off: a transferred queue call ends the agent\'s On Call at the transfer, not when the call ends', async () => {
+    const s = setup();
+    mockSettings.WRAPUP_ENABLED = '0';
+    await s.online('101');
+    await s.mgr.queueLogin('101');
+    await queueCall(s, '6.6');
+    await transferAway(s, '6.6');
+    expect(s.mgr.stateOf('101')).toBe('ready');
+    const n = mockSegments.length;
+    await lateComplete(s, '6.6');
+    expect(s.mgr.stateOf('101')).toBe('ready');
+    expect(mockSegments.length).toBe(n);
+    expect(s.mgr.handedOff.size).toBe(0);
+  });
+
+  it('wrap-up on: a transferred queue call goes to wrap-up at the transfer; its late AgentComplete changes nothing', async () => {
+    const s = setup();
+    mockSettings.WRAPUP_MAX_SECS = '0';
+    await s.online('101');
+    await s.mgr.queueLogin('101');
+    await queueCall(s, '6.6');
+    await transferAway(s, '6.6');
+    expect(s.mgr.snapshot()['101']).toMatchObject({ state: 'wrap_up', reason_code: '__WRAPUP', linkedid: '6.6' });
+    const n = mockSegments.length;
+    await lateComplete(s, '6.6');
+    expect(mockSegments.length).toBe(n);
+  });
+
+  it('the transferred call\'s late AgentComplete does not end the next queue call', async () => {
+    const s = setup();
+    mockSettings.WRAPUP_ENABLED = '0';
+    await s.online('101');
+    await s.mgr.queueLogin('101');
+    await queueCall(s, '6.6');
+    await transferAway(s, '6.6');
+    await queueCall(s, '7.7');
+    await lateComplete(s, '6.6');
+    expect(s.mgr.snapshot()['101']).toMatchObject({ state: 'on_call', linkedid: '7.7', queue: '800' });
+    await complete(s, '7.7');
+    await s.hangup('101');
+    expect(s.mgr.stateOf('101')).toBe('ready');
+  });
+
+  it('a hang-up with no queue leg left up still waits for AgentComplete', async () => {
+    const s = setup();
+    mockSettings.WRAPUP_ENABLED = '0';
+    await s.online('101');
+    await s.mgr.queueLogin('101');
+    await queueCall(s, '8.8');
+    s.monitor.linkedid2channels.set('8.8', new Set(['PJSIP/7001-00000009']));
+    await s.hangup('101');
+    expect(s.mgr.snapshot()['101']).toMatchObject({ state: 'on_call', queue: '800' });
+    await complete(s, '8.8');
+    expect(s.mgr.stateOf('101')).toBe('ready');
+  });
+
   it('finishWrapup returns to Available; only valid in wrap-up', async () => {
     const { mgr, online } = setup();
     mockSettings.WRAPUP_MAX_SECS = '0';
@@ -441,8 +591,12 @@ describe('DND', () => {
     await mgr.queueLogin('101');
     actions.length = 0;
     expect(await mgr.setDnd('101', true)).toEqual([true, 'Do Not Disturb']);
-    expect(actions.map((a) => [a.Action, a.Family ?? a.Queue])).toEqual([
+    // The hint's DND custom states follow the flag (*78 / *79 set them the same way).
+    expect(actions.map((a) => [a.Action, a.Family ?? a.Queue ?? a.Variable ?? a.Command])).toEqual([
       ['DBPut', 'DND'],
+      ['Command', 'database get AMPUSER/101 device'],
+      ['Setvar', 'DEVICE_STATE(Custom:DND101)'],
+      ['Setvar', 'DEVICE_STATE(Custom:DEVDND101)'],
       ['DBPut', 'OPDESK_DNDQ'],
       ['QueueRemove', '800'],
     ]);
@@ -450,8 +604,11 @@ describe('DND', () => {
     expect(mgr.snapshot()['101']).toMatchObject({ state: 'ready', dnd: true, queue_logged_in: false });
     actions.length = 0;
     expect((await mgr.setDnd('101', false))[0]).toBe(true);
-    expect(actions.map((a) => [a.Action, a.Family ?? a.Queue])).toEqual([
+    expect(actions.map((a) => [a.Action, a.Family ?? a.Queue ?? a.Variable ?? a.Command])).toEqual([
       ['DBDel', 'DND'],
+      ['Command', 'database get AMPUSER/101 device'],
+      ['Setvar', 'DEVICE_STATE(Custom:DND101)'],
+      ['Setvar', 'DEVICE_STATE(Custom:DEVDND101)'],
       ['DBDel', 'OPDESK_DNDQ'],
       ['QueueAdd', '800'],
     ]);
@@ -778,5 +935,35 @@ describe('a call on a break or in wrap-up', () => {
     await answer('102');
     await offline('102');
     expect(mgr.snapshot()['102']).toMatchObject({ state: 'logged_out', held_break: 'lunch' });
+  });
+});
+
+describe('group changes move logged-in agents', () => {
+  it('a logged-in agent joins the queue the group gained and leaves the one it lost', async () => {
+    const { monitor, mgr, actions, online } = setup();
+    mockLoginQueues['101'] = ['800'];
+    await online('101');
+    await mgr.queueLogin('101');
+    monitor.addQueueMember({ queue: '800', interface: mgr.interface('101'), membership: 'dynamic', status: '1', paused: false });
+    actions.length = 0;
+    mockLoginQueues['101'] = ['801'];
+    await mgr.syncAssignedQueues(['101']);
+    expect(actions).toEqual(expect.arrayContaining([
+      expect.objectContaining({ Action: 'QueueRemove', Queue: '800' }),
+      expect.objectContaining({ Action: 'QueueAdd', Queue: '801' }),
+    ]));
+    expect(mgr.snapshot()['101']).toMatchObject({ queues: ['801'] });
+    delete mockLoginQueues['101'];
+  });
+
+  it('an agent not logged in stays out; a fixed member is never removed', async () => {
+    const { monitor, mgr, actions, online } = setup();
+    await online('102');
+    monitor.addQueueMember({ queue: '800', interface: 'PJSIP/102', membership: 'static', status: '1', paused: false });
+    mockLoginQueues['102'] = ['801'];
+    actions.length = 0;
+    await mgr.syncAssignedQueues(['102']);
+    expect(actions).toEqual([]);
+    delete mockLoginQueues['102'];
   });
 });

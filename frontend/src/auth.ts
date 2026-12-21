@@ -26,6 +26,10 @@ export type User = {
   allowed_agent_extensions?: string[] | null;
   /** Admin: undefined (see all). Supervisor: list of queue names they can see. */
   allowed_queue_names?: string[] | null;
+  /** Extensions they may act on (break, DND, queue login, hang up, transfer); null = any. */
+  control_agent_extensions?: string[] | null;
+  /** Agents: colleagues are shown as presence only (the server sends nothing more). */
+  presence_only?: boolean;
   /** True when the user's extension has queues to log in to (queue agent); false for
    *  a plain extension. Undefined on servers that predate the flag. */
   is_agent?: boolean;
@@ -53,6 +57,22 @@ export function isFilteredScope(): boolean {
     (Array.isArray(u.allowed_agent_extensions) && u.allowed_agent_extensions.length > 0) ||
     (Array.isArray(u.allowed_queue_names) && u.allowed_queue_names.length > 0)
   );
+}
+
+/**
+ * Whether the signed-in user may act on `ext` (the server checks it again): admin any,
+ * everyone their own, a supervisor what their assignments allow (view-only ones not).
+ */
+export function canControlExtension(ext: string): boolean {
+  const u = getUser();
+  if (!u) return false;
+  if (u.role === 'admin') return true;
+  if (u.extension && String(u.extension) === ext) return true;
+  if (u.role === 'agent') return false;
+  const list = u.control_agent_extensions;
+  // A session from before the list existed: the server still decides.
+  if (list === undefined) return true;
+  return list === null || list.map(String).includes(ext);
 }
 
 /** Human-readable label for a single mode. */
@@ -109,7 +129,7 @@ export async function fetchWithAuth(input: RequestInfo | URL, init?: RequestInit
   return res;
 }
 
-/** Thrown by fetchRecordingBlob; `status` is the HTTP status, 0 for a network failure. */
+/** Thrown by fetchRecordingStreamLink; `status` is the HTTP status, 0 for a network failure. */
 export class RecordingFetchError extends Error {
   readonly status: number;
   constructor(status: number) {
@@ -120,21 +140,22 @@ export class RecordingFetchError extends Error {
 }
 
 /**
- * Fetch a recording with the Bearer header and return an object URL for it.
+ * A short-lived link that plays one recording, for `<audio src>` and downloads.
  *
- * `/api/recordings/...` does not take a token in the query string (a token in a URL
- * ends up in access logs, browser history and copied links), so `<audio src>` and
- * download links point at a blob instead. The caller owns the URL and must
- * `URL.revokeObjectURL` it.
+ * The server runs the same scope checks as /api/recordings/... once and signs a link for that
+ * one file (30 minutes). The browser then streams it with Range requests, so playback starts
+ * at once and can seek anywhere; the access token itself never goes into a URL.
  */
-export async function fetchRecordingBlob(path: string, signal?: AbortSignal): Promise<string> {
+export async function fetchRecordingStreamLink(path: string): Promise<{ url: string; expiresIn: number }> {
   let res: Response;
   try {
-    res = await fetchWithAuth(`/api/recordings/${encodeURIComponent(path)}`, { signal });
-  } catch (e) {
-    if (signal?.aborted) throw e;
+    res = await fetchWithAuth(`/api/recording/stream-link?path=${encodeURIComponent(path)}`);
+  } catch {
     throw new RecordingFetchError(0);
   }
   if (!res.ok) throw new RecordingFetchError(res.status);
-  return URL.createObjectURL(await res.blob());
+  const d = (await res.json()) as { url?: string; expires_in?: number };
+  if (!d.url) throw new RecordingFetchError(500);
+  return { url: d.url, expiresIn: Number(d.expires_in) || 0 };
 }
+

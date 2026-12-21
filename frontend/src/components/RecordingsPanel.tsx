@@ -2,12 +2,12 @@ import { useCallback, useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { FileAudio, History, RefreshCw, Trash2 } from 'lucide-react';
 import {
-  Alert, EmptyState, Loading, Page, Pagination, SearchInput, Table, Toolbar, useConfirm, type Column,
+  Alert, Badge, EmptyState, Loading, Page, Pagination, SearchInput, Table, Toolbar, useConfirm, type Column,
 } from './ui';
 import { api, messageOf } from '../lib/api';
 import { fmtBytes, fmtTimer } from '../lib/format';
 import { PageRange } from './PageRange';
-import { AudioPlayer } from './CallLogPanel';
+import { AudioPlayer, formatCallDate } from './CallLogPanel';
 import type { DateRange } from './analyticsUtils';
 import '../styles/work.css';
 
@@ -118,10 +118,16 @@ export function RecordingsPanel({ dateRange, onDateRangeChange, tabs }: Recordin
     }
   };
 
+  const fileMissing = (r: RecordingRow) => !r.recording_path || r.size_bytes === null;
+
   const columns: Column<RecordingRow>[] = [
     {
       key: 'dateTime', header: t('callLog.table.dateTime'), primary: true,
-      cell: row => <span className="u-nowrap">{new Date(row.calldate).toLocaleString()}</span>,
+      // The same date words as Call History ("Today 10:20"), not the browser's long form.
+      cell: row => {
+        const d = formatCallDate(row.calldate, t);
+        return <span className="u-nowrap">{d.date} <span className="u-mono">{d.time}</span></span>;
+      },
     },
     { key: 'src', header: t('callLog.table.src'), cell: row => <span className="cl-phone">{row.src || '—'}</span> },
     { key: 'dst', header: t('callLog.table.dest'), cell: row => <span className="cl-phone">{row.dst || '—'}</span> },
@@ -138,7 +144,11 @@ export function RecordingsPanel({ dateRange, onDateRangeChange, tabs }: Recordin
     { key: 'size', header: t('recordings.size', 'Size'), cell: row => <span className="u-mono">{fmtBytes(row.size_bytes)}</span> },
     {
       key: 'recording', header: t('callLog.table.recording'),
-      cell: row => <AudioPlayer key={row.recording_path ?? row.uniqueid} recordingPath={row.recording_path} recordingFile={row.recordingfile} />,
+      // A recorded call whose file is gone (retention, a manual delete, a copy kept only on remote
+      // storage): no path, or an indexed path that no longer stats. Said plainly, not a dead player.
+      cell: row => fileMissing(row)
+        ? <Badge tone="neutral">{t('recordings.fileMissing', 'File missing')}</Badge>
+        : <AudioPlayer key={row.recording_path ?? row.uniqueid} recordingPath={row.recording_path} recordingFile={row.recordingfile} />,
     },
     {
       key: 'actions', header: t('common.actions'),
@@ -147,7 +157,7 @@ export function RecordingsPanel({ dateRange, onDateRangeChange, tabs }: Recordin
           type="button"
           className="btn btn-ghost btn-sm btn-icon"
           onClick={() => remove(row)}
-          disabled={deletingId !== null || !row.recording_path}
+          disabled={deletingId !== null || fileMissing(row)}
           aria-busy={deletingId === row.uniqueid}
           title={t('recordings.delete', 'Delete recording')}
           aria-label={t('recordings.delete', 'Delete recording')}

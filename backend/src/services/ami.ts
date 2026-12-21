@@ -28,6 +28,8 @@
  */
 
 import { env } from '../core/config';
+import { extFromInterface } from '../core/member-interface';
+import { isTrunkChannel, isTrunkName } from '../core/pbx-trunks';
 import { getLogger, pyStr } from '../core/logger';
 import { createTask, isoformat, monotonic, pyInt, sleep } from '../core/py';
 import * as dbm from '../db/db-manager';
@@ -103,6 +105,8 @@ interface VadPending {
 }
 
 export type EventCallback = (p: AmiMessage) => unknown;
+/** A detached event callback this many events behind the stream is worth a warning. */
+export const DETACHED_BACKLOG_WARN = 500;
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -112,6 +116,11 @@ export const EVENT_TIMEOUT = 1.0;
 export const AMI_RECONNECT_MIN_DELAY = 3.0; // seconds, first backoff after an unexpected disconnect
 export const AMI_RECONNECT_MAX_DELAY = 30.0; // seconds, backoff ceiling
 export const QUEUE_RECONCILE_INTERVAL = 10.0; // seconds between waiting-caller reconciles
+/** Seconds after a transfer event before active calls are re-read from Asterisk (twice: the
+ *  second read catches the Local-channel clean-up a blind transfer leaves behind). */
+export const TRANSFER_RESYNC_DELAYS = [1.5, 5.0];
+/** An active-call entry whose channel Asterisk no longer lists, and older than this, is stale. */
+export const STALE_CALL_MIN_AGE_SECS = 15;
 // Queue sync retries: up to a minute for app_queue to load after an Asterisk start.
 export const QUEUE_SYNC_ATTEMPTS = 30;
 export const QUEUE_SYNC_RETRY_SECS = 2;
@@ -183,6 +192,7 @@ const WATCHED_EVENTS: ReadonlySet<string> = new Set([
   'QueueMemberPause', 'QueueMemberPaused', 'QueueMemberUnpause',
   'QueueMemberRingInUse', 'QueueSummary',
   'AgentCalled', 'AgentConnect', 'AgentComplete',
+  'BlindTransfer', 'AttendedTransfer',
   'UserEvent',
 ]);
 
@@ -228,11 +238,19 @@ export function meaningful(value: unknown): boolean {
   return true;
 }
 
-/** Extract extension from channel like PJSIP/110-0000001a -> '110'. */
+/**
+ * Extract extension from channel like PJSIP/110-0000001a -> '110'. A leg on one of the
+ * PBX's trunks names no extension, even when the trunk is named with digits (SIP/4321-...).
+ */
 export function extFromChannel(channel: string | null | undefined): string | null {
-  if (!channel) return null;
+  if (!channel || isTrunkChannel(channel)) return null;
   const m = RE_EXT_FROM_CHANNEL.exec(channel);
   return m ? m[1] : null;
+}
+
+/** A phone's channel (PJSIP/201-...), never a leg on a trunk named with digits. */
+function isDeviceChannel(ch: string): boolean {
+  return RE_DEVICE_CHANNEL.test(ch) && !isTrunkChannel(ch);
 }
 
 /** Format a duration (seconds) to HH:MM:SS, or MM:SS when under an hour. */
@@ -278,26 +296,7 @@ function errText(e: unknown): string {
   return e instanceof Error ? e.message : pyStr(e);
 }
 
-/**
- * Bare extension behind a queue member interface or device, for every form OpDesk may see:
- *     'PJSIP/1001' / 'SIP/1001' / 'IAX2/1001'   -> '1001'
- *     'Local/1001@from-queue/n'                 -> '1001'
- *     'Local/1001@from-internal'                -> '1001'
- *     'PJSIP/1001-0000001a' (a channel)          -> '1001'
- *     '1001'                                    -> '1001'
- */
-export function extFromInterface(iface: string | null | undefined): string {
-  if (!iface) return '';
-  const slash = iface.indexOf('/');
-  let tail = slash !== -1 ? iface.slice(slash + 1) : iface;
-  const at = tail.indexOf('@');
-  if (at !== -1) tail = tail.slice(0, at);
-  const s2 = tail.indexOf('/');
-  if (s2 !== -1) tail = tail.slice(0, s2);
-  // A channel name (PJSIP/1001-0000001a) carries a unique suffix after the last dash.
-  const m = /^(\d+)-[0-9a-f]+$/i.exec(tail.trim());
-  return (m ? m[1] : tail).trim();
-}
+export { extFromInterface };
 
 /** True when `iface` is one of the forms an agent's own extension can take in a queue. */
 export function interfaceMatchesExtension(iface: string | null | undefined, ext: string): boolean {
@@ -355,6 +354,37 @@ export interface AMIExtensionsMonitorOptions {
 }
 
 /** Real-time Asterisk extension monitor with ChanSpy supervisor features. */
+/** A PJSIP channel's endpoint: PJSIP/1014-00000c76 -> "1014", PJSIP/carrier-00000c77 -> "carrier".
+ *  Null for anything else (Local, ChanSpy, ...). */
+export function pjsipEndpointOf(channel: string | null | undefined): string | null {
+  const m = channel ? /^PJSIP\/(.+)-[0-9a-f]{8}$/i.exec(channel) : null;
+  return m ? m[1] : null;
+}
+
+/**
+ * Which side of a call a PJSIP channel is: an endpoint named by digits is an extension (the
+ * agent's browser, app or desk phone); any other endpoint is a trunk (the customer's side).
+ * Null for anything that is not a PJSIP channel (Local, ChanSpy, ...), which carries no RTP.
+ */
+export function qosLegOfChannel(channel: string): { leg: 'agent' | 'carrier'; extension: string | null } | null {
+  const endpoint = pjsipEndpointOf(channel);
+  if (!endpoint) return null;
+  return /^\d+$/.test(endpoint) ? { leg: 'agent', extension: endpoint } : { leg: 'carrier', extension: null };
+}
+
+/** A PJSIP leg's answer time and what the probe read from Asterisk (see noteLegUp). */
+interface LegMedia {
+  upAt: number;
+  codec: string | null;
+  media_addr: string | null;
+  signal_addr: string | null;
+}
+/** Read a leg's codec/addresses this long after it answers: ICE has nominated its pair by then. */
+const LEG_PROBE_DELAY_MS = 4000;
+/** Safety net for legs whose Hangup never arrived (an AMI reconnect). */
+const LEG_MEDIA_MAX = 500;
+const LEG_MEDIA_TTL_MS = 12 * 3600 * 1000;
+
 export class AMIExtensionsMonitor {
   host: string;
   port: number;
@@ -374,6 +404,10 @@ export class AMIExtensionsMonitor {
   private stopRequested = false;
   private dispatchChain: Promise<void> = Promise.resolve();
   private queueReconcileTimer: NodeJS.Timeout | null = null;
+  /** Extensions a transfer touched: their next resync takes the far end from ConnectedLine. */
+  private transferredExts: Set<string> = new Set();
+  private transferResyncTimers: NodeJS.Timeout[] = [];
+  private reconcileTicks = 0;
 
   // Live state
   extensions: Map<string, AmiMessage> = new Map(); // ext -> last ExtensionStatus response
@@ -386,6 +420,7 @@ export class AMIExtensionsMonitor {
   /** ext -> channel driver (PJSIP / SIP / ...), learned from channels, members and the PBX DB. */
   techByExt: Map<string, string> = new Map();
   eventCallbacks: EventCallback[] = [];
+  private detachedCallbacks: Map<EventCallback, EventCallback> = new Map();
   rawEventSink: ((p: AmiMessage) => unknown) | null = null; // System Logs: every AMI event
 
   // Queue state
@@ -401,6 +436,9 @@ export class AMIExtensionsMonitor {
   // Linkedid -> (ext -> entry) of calls whose extension started a new call before the old
   // call's final hangup arrived: kept for that hangup's Linkedid sweep (see parkEndedCall).
   endedCalls: Map<string, Map<string, CallInfo>> = new Map();
+  // ext -> its other calls in progress, oldest first: a newer call (call waiting, a consult
+  // call) took the extension's active_calls entry while these were still up (see holdAside).
+  heldCalls: Map<string, CallInfo[]> = new Map();
   callNotificationCallback: ((ext: string) => unknown) | null = null;
   incomingCallCallback: ((ext: string, caller: string, callId: string, displayName: string) => unknown) | null = null;
   callOutcomeCallback: ((ext: string, callStatus: string, linkedid: string) => unknown) | null = null;
@@ -605,6 +643,12 @@ export class AMIExtensionsMonitor {
   // ------------------------------------------------------------------
   // Call-info helpers
   // ------------------------------------------------------------------
+  /** One of this PBX's extensions: the loaded list when there is one, else the old 3-5 digit rule. */
+  isOwnExt(n: unknown): n is string {
+    const s = pyStr(n ?? '');
+    return this.monitored.size ? this.monitored.has(s) : isExtNumber(s);
+  }
+
   /** Get or create the active_calls entry for *ext*. */
   callInfo(ext: string): CallInfo {
     let info = this.activeCalls.get(ext);
@@ -613,6 +657,113 @@ export class AMIExtensionsMonitor {
       this.activeCalls.set(ext, info);
     }
     return info;
+  }
+
+  /** A live entry of a call other than `linkedid`: its channel has had no Hangup yet. */
+  private isOtherCallInProgress(info: CallInfo | undefined, linkedid: string, ch = ''): boolean {
+    if (!info || info['ended']) return false;
+    const own = pyStr(info['linkedid'] ?? '');
+    const infoCh = pyStr(info['channel'] ?? '');
+    if (!own || !linkedid || own === linkedid || !infoCh || infoCh === ch) return false;
+    return this.ch2linkedid.has(infoCh);
+  }
+
+  /**
+   * A new call reached an extension that is on another call (call waiting, or the extension
+   * placing a consult call): the call in progress moves aside, so the new call's legs fill a
+   * fresh entry instead of overwriting its caller, Linkedid and answer time. It comes back
+   * when the newer call ends first (restoreHeld) and is handled as itself when it ends first.
+   */
+  private holdAside(ext: string, info: CallInfo): void {
+    const list = this.heldCalls.get(ext) ?? [];
+    list.push(info);
+    this.heldCalls.set(ext, list);
+  }
+
+  /** Remove and return the call held aside for `ext` whose channel is `ch`. */
+  private takeHeld(ext: string, ch: string): CallInfo | null {
+    const list = this.heldCalls.get(ext);
+    const i = list ? list.findIndex((h) => (h['channel'] ?? null) === ch) : -1;
+    if (!list || i < 0) return null;
+    const [held] = list.splice(i, 1);
+    if (!list.length) this.heldCalls.delete(ext);
+    return held;
+  }
+
+  /**
+   * The entry of `ext`'s call that an event on channel `ch` (Linkedid `lid`) is about: a call
+   * held aside on that channel or Linkedid, else the active entry when it is that call (or
+   * nothing says otherwise). When the active entry is another call in progress, `find`
+   * returns null (a late event of a call already set aside or over must not write into it),
+   * `touch` too, and `start` (a new call reaching the extension) sets that call aside and
+   * returns a fresh entry. `touch` and `start` create the entry when there is none.
+   */
+  callEntry(ext: string, ch: string, lid: string, mode: 'find' | 'touch' | 'start'): CallInfo | null {
+    // An event without a Linkedid (the dial API's own DialEnd of an Originate) still belongs to
+    // the call its channel is on.
+    lid = lid || this.ch2linkedid.get(ch) || '';
+    const held = this.heldCalls.get(ext)?.find((h) => (h['channel'] ?? null) === ch || (!!lid && h['linkedid'] === lid));
+    if (held) return held;
+    const info = this.activeCalls.get(ext);
+    if (info && this.isOtherCallInProgress(info, lid, ch)) {
+      if (mode !== 'start') return null;
+      this.holdAside(ext, info);
+      const fresh: CallInfo = {};
+      this.activeCalls.set(ext, fresh);
+      return fresh;
+    }
+    if (info || mode === 'find') return info ?? null;
+    return this.callInfo(ext);
+  }
+
+  /** The Linkedid an event belongs to: its own field, else the one tracked for its channel. */
+  private lidOf(p: AmiMessage, ch: string): string {
+    return p['Linkedid'] || this.ch2linkedid.get(ch) || '';
+  }
+
+  /** The latest call held aside for `ext` that is still up, removed from the list. */
+  private restoreHeld(ext: string): CallInfo | null {
+    const list = this.heldCalls.get(ext);
+    if (!list) return null;
+    let found: CallInfo | null = null;
+    while (list.length && !found) {
+      const h = list.pop()!;
+      if (!h['ended'] && h['channel'] && this.ch2linkedid.has(pyStr(h['channel']))) found = h;
+    }
+    if (!list.length) this.heldCalls.delete(ext);
+    return found;
+  }
+
+  /**
+   * The entry the extension's card and Active Calls row show: the active one, except that a
+   * call still ringing in on top of an answered call leaves the answered call on screen.
+   */
+  displayCall(ext: string): CallInfo | undefined {
+    const info = this.activeCalls.get(ext);
+    const list = this.heldCalls.get(ext);
+    const held = list?.[list.length - 1];
+    if (held && !held['ended'] && held['answer_time'] && (!info || info['ended'] || !info['answer_time'])) return held;
+    return info;
+  }
+
+  /**
+   * The extension's active entry lost its channel. A call held aside that is still up takes
+   * its place (the ended one is parked for its own call's final hangup); otherwise the entry
+   * goes on the final hangup and is flagged ended before it.
+   */
+  private endActiveCall(ext: string, info: CallInfo, isFinalHangup: boolean): void {
+    const next = this.restoreHeld(ext);
+    if (next) {
+      if (!isFinalHangup) {
+        info['ended'] = true;
+        info['state'] = 'Down';
+        this.parkEndedCall(ext, info);
+      }
+      this.activeCalls.set(ext, next);
+      return;
+    }
+    if (isFinalHangup) this.activeCalls.delete(ext);
+    else this.markCallEnded(ext, info);
   }
 
   /**
@@ -700,7 +851,8 @@ export class AMIExtensionsMonitor {
 
   /** Pick the best number to show for a call, in priority order. */
   displayNumber(info: CallInfo, ext: string): string {
-    for (const key of ['original_destination', 'caller', 'destination', 'exten', 'callerid']) {
+    // `transferred_to` first: after a transfer the call's original party is no longer on it.
+    for (const key of ['transferred_to', 'original_destination', 'caller', 'destination', 'exten', 'callerid']) {
       const v = info[key];
       if (v && v !== ext && meaningful(v)) return v;
     }
@@ -724,6 +876,9 @@ export class AMIExtensionsMonitor {
     if (target === caller || !meaningful(target)) return;
     // Only internal extensions (3-5 digits); external numbers would leave stale entries.
     if (!isdigit(target) || target.length > 5) return;
+    // The target is on another call: its own leg's Newchannel starts this call's entry. A
+    // placeholder here would stamp this caller on the call it is talking on.
+    if (this.isOtherCallInProgress(this.activeCalls.get(target), linkedid)) return;
     const t = this.callInfo(target);
     t['caller'] = caller; // Always set caller for incoming call detection
     if (!t['original_destination']) t['original_destination'] = caller;
@@ -797,8 +952,31 @@ export class AMIExtensionsMonitor {
     if (ok) {
       if (enabled) this.dnd.add(e);
       else this.dnd.delete(e);
+      await this.syncDndDeviceState(e, enabled);
     }
     return ok;
+  }
+
+  /**
+   * Set the DND custom device states as the PBX's own *78 / *79 do: Custom:DND<ext> and
+   * Custom:DEVDND<device> for each of the extension's devices. The extension's hint ORs the
+   * phone with Custom:DND<ext>; writing only the AstDB flag left it BUSY after DND went off
+   * here, so the idle phone's hint (and every BLF lamp on it) read Busy. Best effort: the flag
+   * is what blocks calls.
+   */
+  private async syncDndDeviceState(ext: string, enabled: boolean): Promise<void> {
+    if (!/^[\w-]+$/.test(ext)) return;
+    const state = enabled ? 'BUSY' : 'NOT_INUSE';
+    let devices = [ext];
+    const resp = await this.sendAsync('Command', { Command: `database get AMPUSER/${ext} device` });
+    const line = resp ? commandOutputLines(resp).find((l) => l.startsWith('Value:')) : undefined;
+    const listed = (line ? line.slice('Value:'.length) : '').split('&').map((d) => d.trim()).filter((d) => /^[\w-]+$/.test(d));
+    if (listed.length) devices = listed;
+    const names = [`Custom:DND${ext}`, ...devices.map((d) => `Custom:DEVDND${d}`)];
+    for (const name of names) {
+      const r = await this.sendAsync('Setvar', { Variable: `DEVICE_STATE(${name})`, Value: state });
+      if (!r || !r.includes('Response: Success')) log.warning('DND: could not set %s to %s', name, state);
+    }
   }
 
   /** Hydrate `dnd` from AstDB (`database show DND`), both CLI reply shapes. */
@@ -875,6 +1053,7 @@ export class AMIExtensionsMonitor {
     const newCh2ext = new Map<string, string>();
     const newChCallerid = new Map<string, string>();
     const newAnswered = new Map<string, string>();
+    const newHeld = new Map<string, CallInfo[]>();
     // EVERY channel Asterisk listed, extension or not: a caller waiting in a queue sits on a
     // trunk channel, which names no extension but is very much alive.
     const liveChannels = new Set<string>();
@@ -897,7 +1076,10 @@ export class AMIExtensionsMonitor {
       const connected = cur['ConnectedLineNum'] || '';
       newChCallerid.set(ch, callerid);
 
-      const existing = this.activeCalls.get(ext);
+      // The entry of the call on this very channel (the active one or one held aside), else
+      // the extension's active entry for its first listed channel (a renamed channel).
+      const own = [this.activeCalls.get(ext), ...(this.heldCalls.get(ext) ?? [])].find((c) => c && c['channel'] === ch);
+      const existing = own ?? (newActive.has(ext) ? undefined : this.activeCalls.get(ext));
       let info: CallInfo;
       if (existing && truthyObj(existing)) {
         info = { ...existing };
@@ -917,9 +1099,24 @@ export class AMIExtensionsMonitor {
         destination: connected,
         original_destination: meaningful(connected) ? connected : dget(info, 'original_destination', ''),
       });
-      // Python keyed by ext with "last channel wins"; keep that.
-      newActive.set(ext, info);
-      if ((state || 'Up') === 'Up' && RE_DEVICE_CHANNEL.test(ch)) newAnswered.set(ch, ext);
+      // A transfer changed who this extension talks to: the far end is the connected line now,
+      // not the caller / number the call started with (which displayNumber would keep showing).
+      if (this.transferredExts.has(ext) && meaningful(connected) && connected !== ext && connected !== info['transferred_from']) {
+        info['caller'] = connected;
+        info['original_destination'] = connected;
+        if (info['transferred_to']) info['transferred_to'] = connected;
+        delete info['queue_caller'];
+      }
+      // Python keyed by ext with "last channel wins"; keep that, except that the channel the
+      // active entry was on stays active and the extension's other live calls are held aside.
+      const prev = newActive.get(ext);
+      if (prev && prev['channel'] === this.activeCalls.get(ext)?.['channel']) {
+        newHeld.set(ext, [...(newHeld.get(ext) ?? []), info]);
+      } else {
+        if (prev) newHeld.set(ext, [...(newHeld.get(ext) ?? []), prev]);
+        newActive.set(ext, info);
+      }
+      if ((state || 'Up') === 'Up' && isDeviceChannel(ch)) newAnswered.set(ch, ext);
       const linkedid = cur['Linkedid'] || '';
       if (linkedid && !info['linkedid']) info['linkedid'] = linkedid;
       if (linkedid) {
@@ -938,6 +1135,7 @@ export class AMIExtensionsMonitor {
       if (info['ended'] && !newActive.has(ext)) this.parkEndedCall(ext, info);
     }
     this.activeCalls = newActive;
+    this.heldCalls = newHeld;
     this.ch2ext = newCh2ext;
     this.chCallerid = newChCallerid;
     this.answeredCh = newAnswered;
@@ -1006,12 +1204,41 @@ export class AMIExtensionsMonitor {
     }
   }
 
-  registerEventCallback(callback: EventCallback): void {
-    this.eventCallbacks.push(callback);
+  /**
+   * Run `callback` for every AMI event, after the event's own handler. By default the event
+   * pipeline waits for it. `detached` gives it its own queue instead: it still sees every event
+   * once and in order, but the pipeline does not wait. For callbacks that write to the
+   * database: when MySQL stalls (a disk that stops completing writes), an awaited write held
+   * every later AMI event, Hangups included, and the cards kept showing calls that were over.
+   */
+  registerEventCallback(callback: EventCallback, opts: { detached?: boolean } = {}): void {
+    if (!opts.detached) {
+      this.eventCallbacks.push(callback);
+      return;
+    }
+    let chain: Promise<void> = Promise.resolve();
+    let backlog = 0;
+    const wrapped: EventCallback = (p) => {
+      backlog += 1;
+      if (backlog === DETACHED_BACKLOG_WARN) log.warning('Event callback is %d events behind the AMI stream (slow database?)', backlog);
+      chain = chain
+        .then(() => callback(p))
+        .then(
+          () => undefined,
+          (e) => log.error('Event callback error: %s', errText(e)),
+        )
+        .finally(() => {
+          backlog -= 1;
+        });
+    };
+    this.detachedCallbacks.set(callback, wrapped);
+    this.eventCallbacks.push(wrapped);
   }
 
   unregisterEventCallback(callback: EventCallback): void {
-    const i = this.eventCallbacks.indexOf(callback);
+    const target = this.detachedCallbacks.get(callback) ?? callback;
+    this.detachedCallbacks.delete(callback);
+    const i = this.eventCallbacks.indexOf(target);
     if (i !== -1) this.eventCallbacks.splice(i, 1);
   }
 
@@ -1075,9 +1302,43 @@ export class AMIExtensionsMonitor {
    * to it. VOICEMAIL (something answered) and ABANDONED (the queue's verdict, not one
    * agent's miss) do not; nor does anything answered.
    */
-  shouldNotifyMissedOrBusy(cause: unknown, callInfo: CallInfo | null = null): boolean {
+  shouldNotifyMissedOrBusy(cause: unknown, callInfo: CallInfo | null = null, legAnswered = false): boolean {
+    // The hanging-up device leg itself answered: a call answered on the phone that ended while
+    // a second call rang the extension was read against that ringing call's entry.
+    if (legAnswered) return false;
+    // Cause 26 ("non-selected user clearing"): another device or agent took the call -- a
+    // colleague on a ring-all queue, or the same extension's phone while its browser rang. The
+    // caller was served, so nobody gets a missed-call notice. Agent reports read the CDR.
+    if (pyStr(cause).trim() === '26') return false;
     if (callInfo && callInfo['answer_time']) return false;
     return NOTIFY_OUTCOMES.has(this.mapCauseToStatus(cause));
+  }
+
+  /**
+   * True when *info* is another call's entry, and that call is still in progress: tagged with
+   * a different Linkedid whose channels are still up. A Linkedid with no live channels left is
+   * not proof of another call (an entry can carry its own call's premature per-channel
+   * Linkedid), so that case still counts as this call.
+   */
+  /**
+   * `ch`, a phone of `ext` that just hung up, was the extension's last phone on the call whose
+   * entry sits on a non-phone leg (Local/<ext>@...) of that same call.
+   */
+  private phoneLeftLocalCall(ext: string, ch: string, info: CallInfo, linkedid: string): boolean {
+    if (info['ended'] || !linkedid || info['linkedid'] !== linkedid) return false;
+    const isPhone = (c: string) => isDeviceChannel(c) && extFromChannel(c) === ext;
+    const entryCh = pyStr(info['channel'] ?? '');
+    if (!isPhone(ch) || !entryCh || entryCh === ch || isPhone(entryCh)) return false;
+    for (const c of this.ch2ext.keys()) {
+      if (c !== ch && isPhone(c) && this.ch2linkedid.get(c) === linkedid) return false;
+    }
+    return true;
+  }
+
+  private isOtherLiveCall(info: CallInfo, linkedid: string, trackedLinkedid: string): boolean {
+    const own = pyStr(info['linkedid'] ?? '');
+    if (!own || own === linkedid || own === trackedLinkedid) return false;
+    return (this.linkedid2channels.get(own)?.size ?? 0) > 0;
   }
 
   /**
@@ -1242,6 +1503,14 @@ export class AMIExtensionsMonitor {
 
       const cause = dget(hangupEvent, 'Cause', '');
       const dialStatus = dget(callInfo, 'dialstatus', '');
+
+      // A supervisor's listen / whisper / barge leg (originated with a 'spy-' Linkedid) is not a
+      // call: no customer and no outcome, and the call log already folds it into the monitored
+      // call's journey. Pushed anyway, it reached the webhooks as "1009 -> 1011".
+      if (pyStr(hangupEvent['Linkedid'] || callInfo['linkedid'] || '').startsWith('spy-')) {
+        log.info(`⏸️ Skipping CRM send for ${pyStr(ext)}: supervision leg, not a call`);
+        return;
+      }
 
       if (!queue) queue = callInfo['queue'] || null;
       // The queue's own extension: push from the agent's perspective instead.
@@ -1560,6 +1829,12 @@ export class AMIExtensionsMonitor {
       // elsewhere, and this one must not inherit its start_time, peer or queue fields.
       info = {};
       this.activeCalls.set(ext, info);
+    } else if (this.isOtherCallInProgress(info, linkedid, ch)) {
+      // A second call on an extension that is talking (call waiting, a consult call): the
+      // call in progress steps aside rather than being overwritten by this one.
+      this.holdAside(ext, info);
+      info = {};
+      this.activeCalls.set(ext, info);
     }
     info['channel'] = ch;
     // The final-hangup sweep finds the call by it, even when the last leg to leave is a
@@ -1619,6 +1894,8 @@ export class AMIExtensionsMonitor {
     const ch = dget(p, 'Channel', '');
     let uniqueid = dget(p, 'Uniqueid', '');
     const cause = dget(p, 'Cause', '');
+    // The leg's RTPAUDIOQOS VarSet comes just before its Hangup; keep the probe a moment longer.
+    if (this.legMedia.has(ch)) setTimeout(() => this.legMedia.delete(ch), 5000).unref();
 
     log.info(`🔔 Hangup event received: Channel=${ch}, Uniqueid=${uniqueid}, Cause=${cause}`);
 
@@ -1627,6 +1904,9 @@ export class AMIExtensionsMonitor {
       return;
     }
     if (!uniqueid) uniqueid = this.ch2uniqueid.get(ch) || '';
+    // A device leg that answered was a conversation, never a missed call -- whatever entry the
+    // extension holds by now. Read before it is dropped (see shouldNotifyMissedOrBusy).
+    const chAnswered = this.answeredCh.has(ch);
     this.answeredCh.delete(ch);
 
     // Post-call VAD for a recorded channel (by uniqueid, else by channel for Local/
@@ -1719,11 +1999,12 @@ export class AMIExtensionsMonitor {
     // Whether a channel-specific path below pushed this call from an extension's side; the
     // Linkedid sweep at the end only covers a call nothing else pushed.
     let extensionPushed = false;
-    const pushes = (pushExt: string | null) => isExtNumber(pushExt) && !this.queues.has(pushExt);
+    const pushes = (pushExt: string | null) =>
+      this.isOwnExt(pushExt) && !isTrunkName(pushExt) && !this.queues.has(pushExt);
 
     // Trunk/system channels are not call participants.
-    const isTrunkChannel = ch.startsWith('PJSIP/asterisk-') || ch.startsWith('SIP/asterisk-');
-    if (isTrunkChannel && isFinalHangup) {
+    const isSystemTrunk = ch.startsWith('PJSIP/asterisk-') || ch.startsWith('SIP/asterisk-');
+    if (isSystemTrunk && isFinalHangup) {
       log.debug(`⏸️ Skipping CRM send for trunk channel ${ch} - CRM should be sent from agent/extension perspective`);
       isFinalHangup = false;
     }
@@ -1753,7 +2034,7 @@ export class AMIExtensionsMonitor {
               // Only the party that was rung has a missed call: when actualExt fell
               // back to callerExt (who placed the call) there is nobody to notify.
               const [notify, callerVal] = this.missedCallParty(actualExt, callerInfo, actualExt !== callerExt ? callerExt : '');
-              if (actualExt && actualExt !== callerExt && notify && this.shouldNotifyMissedOrBusy(cause, callerInfo)) {
+              if (actualExt && actualExt !== callerExt && notify && this.shouldNotifyMissedOrBusy(cause, callerInfo, chAnswered)) {
                 this.notifyMissedCall(actualExt, callerVal, queue || callerInfo['queue'] || null, uniqueid, cause);
               }
             }
@@ -1777,7 +2058,7 @@ export class AMIExtensionsMonitor {
             const notifExt = isExtNumber(ext) ? ext! : null;
             if (notifExt && notifExt !== callerExt) {
               const [notify, callerVal] = this.missedCallParty(notifExt, callerInfo, callerExt);
-              if (notify && this.shouldNotifyMissedOrBusy(cause, callerInfo)) {
+              if (notify && this.shouldNotifyMissedOrBusy(cause, callerInfo, chAnswered)) {
                 this.notifyMissedCall(notifExt, callerVal, queue || callerInfo['queue'] || null, uniqueid, cause);
               }
             }
@@ -1786,9 +2067,11 @@ export class AMIExtensionsMonitor {
       }
     }
 
-    // The extension's own call entry
+    // The extension's own call entry (or, when this leg is a call a newer one set aside, that
+    // call's own entry: it is pushed and reported as itself, never as the newer call).
     if (ext) {
-      const extInfo = this.activeCalls.get(ext) ?? null;
+      const held = this.takeHeld(ext, ch);
+      const extInfo = held ?? this.activeCalls.get(ext) ?? null;
       // Entries made by other events may lack the Linkedid the final-hangup sweep needs.
       if (extInfo && truthyObj(extInfo) && linkedid && !extInfo['linkedid']) extInfo['linkedid'] = linkedid;
       if (extInfo && truthyObj(extInfo)) {
@@ -1810,14 +2093,14 @@ export class AMIExtensionsMonitor {
             this.scheduleCallFinished(ext, extInfo, p, queue, 'extension');
             extensionPushed = extensionPushed || pushes(ext);
             const [notify, callerVal] = this.missedCallParty(ext, extInfo, '', startedCall);
-            if (notify && this.shouldNotifyMissedOrBusy(cause, extInfo)) {
+            if (notify && this.shouldNotifyMissedOrBusy(cause, extInfo, chAnswered)) {
               this.notifyMissedCall(ext, callerVal, queue || extInfo['queue'] || null, uniqueid, cause);
             }
           }
         } else {
           log.info(`⏸️ Skipping CRM send for extension ${ext} - other channels still active (transfer in progress)`);
           const [notify, callerVal] = this.missedCallParty(ext, extInfo, '', startedCall);
-          if (notify && this.shouldNotifyMissedOrBusy(cause, extInfo)) {
+          if (notify && this.shouldNotifyMissedOrBusy(cause, extInfo, chAnswered)) {
             this.notifyMissedCall(ext, callerVal, queue || extInfo['queue'] || null, uniqueid, cause);
           }
         }
@@ -1839,11 +2122,39 @@ export class AMIExtensionsMonitor {
         }
         // Drop the entry only on the final hangup: while sibling legs live (a transfer, or
         // the agent hanging up before the trunk) the truly-final hangup still needs this
-        // call's context for the push. Until then it is flagged ended, not shown.
-        if (isFinalHangup) this.activeCalls.delete(ext);
-        else this.markCallEnded(ext, extInfo);
+        // call's context for the push. Until then it is flagged ended, not shown. A call held
+        // aside that is still up becomes the extension's entry again.
+        if (held) {
+          if (!isFinalHangup) {
+            held['ended'] = true;
+            held['state'] = 'Down';
+            this.parkEndedCall(ext, held);
+          }
+        } else {
+          this.endActiveCall(ext, extInfo, isFinalHangup);
+        }
       } else if (extInfo && truthyObj(extInfo) && (extInfo['destchannel'] ?? null) === ch) {
         delete extInfo['destchannel'];
+      } else if (extInfo && truthyObj(extInfo) && !isFinalHangup && this.phoneLeftLocalCall(ext, ch, extInfo, linkedid)) {
+        // The entry follows the call's Local leg (a queue, ring group or originated call), and
+        // the extension's phone just left that call: a Redirect sent the caller elsewhere (it
+        // raises no transfer event, so no resync follows). The call goes on without this
+        // extension; its entry ends now, kept for the final hangup's push, instead of riding
+        // the Local leg for as long as the caller talks to someone else.
+        log.info(`📴 ${ext}: its phone ${ch} left call ${linkedid}, still up on ${pyStr(extInfo['channel'])} - the extension's part ends`);
+        if (held) {
+          held['ended'] = true;
+          held['state'] = 'Down';
+          this.parkEndedCall(ext, held);
+        } else {
+          this.endActiveCall(ext, extInfo, false);
+        }
+      } else if (extInfo && truthyObj(extInfo) && this.isOtherLiveCall(extInfo, linkedid, trackedLinkedid)) {
+        // The entry is another call's, still in progress: a second call rang in and took it over
+        // while this one was talking. Its CRM data, missed-call verdict and live row are that
+        // call's own -- sending them for this hangup and deleting the entry pushed the wrong call
+        // to the CRM and dropped a ringing call from Live Calls.
+        log.info(`⏸️ ${ext}: ${ch} (${linkedid}) ended; the entry belongs to the live call ${pyStr(extInfo['linkedid'])} - left alone`);
       } else if (extInfo && truthyObj(extInfo)) {
         // Channel mismatch, but on the final hangup the entry still gets its push.
         if (isFinalHangup) {
@@ -1856,7 +2167,7 @@ export class AMIExtensionsMonitor {
             this.scheduleCallFinished(ext, extInfo, p, queue, 'extension');
             extensionPushed = extensionPushed || pushes(ext);
             const [notify, callerVal] = this.missedCallParty(ext, extInfo, '', startedCall);
-            if (notify && this.shouldNotifyMissedOrBusy(cause, extInfo)) {
+            if (notify && this.shouldNotifyMissedOrBusy(cause, extInfo, chAnswered)) {
               this.notifyMissedCall(ext, callerVal, queue || extInfo['queue'] || null, uniqueid, cause);
             }
           }
@@ -1864,10 +2175,12 @@ export class AMIExtensionsMonitor {
       }
     }
 
-    // Any remaining channels of this extension (multiple channels per extension)
+    // Any remaining channels of this extension (multiple channels per extension), except
+    // those of its calls still in progress.
     if (ext) {
+      const inProgress = new Set<unknown>([this.activeCalls.get(ext)?.['channel'], ...(this.heldCalls.get(ext) ?? []).map((h) => h['channel'])]);
       for (const [chName, extName] of [...this.ch2ext]) {
-        if (extName !== ext) continue;
+        if (extName !== ext || inProgress.has(chName)) continue;
         this.ch2ext.delete(chName);
         this.chCallerid.delete(chName);
         const chUid = this.ch2uniqueid.get(chName);
@@ -1888,8 +2201,7 @@ export class AMIExtensionsMonitor {
     // the final hangup; before that the entry keeps the call's context for the sweep below.
     for (const [extName, info] of [...this.activeCalls]) {
       if ((info['channel'] ?? null) === ch) {
-        if (isFinalHangup) this.activeCalls.delete(extName);
-        else this.markCallEnded(extName, info);
+        this.endActiveCall(extName, info, isFinalHangup);
       } else if ((info['destchannel'] ?? null) === ch) {
         delete info['destchannel'];
       }
@@ -1918,6 +2230,13 @@ export class AMIExtensionsMonitor {
       // read the queue wait and answer flags from: reap it once they have run.
       if (info['channel']) this.activeCalls.delete(extName);
       else later.push([extName, info]);
+    }
+    // Calls held aside on this Linkedid whose own leg never reported its end.
+    for (const [extName, list] of [...this.heldCalls]) {
+      const keep = list.filter((h) => (h['linkedid'] ?? '') !== linkedid);
+      for (const h of list) if (!keep.includes(h)) pending.push([extName, h]);
+      if (keep.length) this.heldCalls.set(extName, keep);
+      else this.heldCalls.delete(extName);
     }
     const parked = this.endedCalls.get(linkedid);
     this.endedCalls.delete(linkedid);
@@ -1955,9 +2274,15 @@ export class AMIExtensionsMonitor {
 
     if (meaningful(callerid)) this.chCallerid.set(ch, callerid);
 
-    if (ext) {
-      const info = this.callInfo(ext);
-      if (meaningful(callerid)) info['callerid'] = callerid;
+    const info = ext ? this.callEntry(ext, ch, this.lidOf(p, ch), 'touch') : null;
+    if (ext && info) {
+      // An extension's own leg changing its caller ID to another number is the outbound route
+      // writing the number the trunk will send (1059 becomes 4550), not somebody calling 1059:
+      // the incoming party never arrives as CallerIDNum on the called endpoint's own channel.
+      // Kept, the CRM push read it as the incoming caller and reported the outbound call as
+      // inbound "4550 -> 1059".
+      const ownLegRewrite = /^(PJSIP|SIP)\//.test(ch) && extFromChannel(ch) === ext && callerid !== ext;
+      if (meaningful(callerid) && !ownLegRewrite) info['callerid'] = callerid;
       // CallerID *name* for the CRM push (Asterisk often sends "<unknown>").
       const cidName = (p['CallerIDName'] || '').trim();
       if (cidName && cidName !== '<unknown>' && cidName !== 'unknown') info['callerid_name'] = cidName;
@@ -1979,8 +2304,8 @@ export class AMIExtensionsMonitor {
     const conn = dget(p, 'ConnectedLineNum', '');
     const ext = this.resolveExt(ch);
     if (!ext || conn === ext || !meaningful(conn)) return;
-    const info = this.activeCalls.get(ext);
-    if (info === undefined || info['ended']) return;
+    const info = this.callEntry(ext, ch, this.lidOf(p, ch), 'find');
+    if (!info || info['ended']) return;
     info['destination'] = conn;
     if (!('original_destination' in info)) info['original_destination'] = conn;
   }
@@ -2010,7 +2335,8 @@ export class AMIExtensionsMonitor {
     const destch = dget(p, 'DestChannel', '');
     this.learnTech(destch);
 
-    const info = this.callInfo(ext);
+    const lid = this.lidOf(p, ch);
+    const info = this.callEntry(ext, ch, lid, 'start')!;
     info['channel'] = ch;
     if (!('state' in info)) info['state'] = 'Dialing';
     info['destchannel'] = destch;
@@ -2031,7 +2357,7 @@ export class AMIExtensionsMonitor {
     }
     // The party dialling: an inbound trunk leg is keyed by the DID it came in on, but the
     // callee's caller is the outside number on that leg.
-    const callerNum: string = !isExtNumber(ext) && meaningful(info['caller']) && info['caller'] !== ext ? info['caller'] : ext;
+    const callerNum: string = !this.isOwnExt(ext) && meaningful(info['caller']) && info['caller'] !== ext ? info['caller'] : ext;
     if (dialed) {
       info['exten'] = dialed;
       if (!('original_destination' in info)) info['original_destination'] = dialed;
@@ -2041,7 +2367,8 @@ export class AMIExtensionsMonitor {
     // Track the destination extension's channel (internal extensions only)
     const destExt = destch ? extFromChannel(destch) : null;
     if (destExt && !DIALPLAN_CTX.has(destExt)) {
-      const destInfo = this.callInfo(destExt);
+      // The callee's entry for THIS call: an extension already talking keeps its call aside.
+      const destInfo = this.callEntry(destExt, destch, p['DestLinkedid'] || lid, 'start')!;
       destInfo['channel'] = destch;
       if (!('state' in destInfo)) destInfo['state'] = 'Ringing';
       destInfo['caller'] = callerNum;
@@ -2084,8 +2411,9 @@ export class AMIExtensionsMonitor {
       }
     }
 
+    const lid = this.lidOf(p, ch);
     if (ext) {
-      const info = this.activeCalls.get(ext);
+      const info = this.callEntry(ext, ch, lid, 'find');
       if (info && truthyObj(info)) {
         // ANSWER always wins; never let a later CANCEL overwrite it.
         const current = pyStr(dget(info, 'dialstatus', '')).toUpperCase();
@@ -2101,7 +2429,9 @@ export class AMIExtensionsMonitor {
     let destExt = destch ? extFromChannel(destch) : null;
     if (!destExt && meaningful(destexten) && isdigit(destexten) && destexten.length <= 5) destExt = destexten;
     if (destExt) {
-      const destInfo = this.activeCalls.get(destExt);
+      // This call's entry only: once the callee's leg is over, the extension's entry may be
+      // the call it is still talking on, which a late DialEnd must not re-point at the dead leg.
+      const destInfo = this.callEntry(destExt, destch, p['DestLinkedid'] || this.ch2linkedid.get(destch) || lid, 'find');
       // An ended entry's channel is gone: a late DialEnd must not map it back to life.
       if (destInfo && truthyObj(destInfo) && !destInfo['ended']) {
         if (destch) {
@@ -2169,16 +2499,18 @@ export class AMIExtensionsMonitor {
     const ext = this.resolveExt(ch);
     const state = p['ChannelStateDesc'] || dget(p, 'ChannelState', '');
 
-    if (ext) {
-      const info = this.callInfo(ext);
+    const info = ext ? this.callEntry(ext, ch, this.lidOf(p, ch), 'touch') : null;
+    if (ext && info) {
       info['state'] = state;
       if (state === 'Up' && 'answer_time' in info && info['answer_time'] === null) info['answer_time'] = new Date();
       if (!('start_time' in info)) {
         info['start_time'] = new Date();
         info['answer_time'] = null;
       }
-      if (state === 'Up' && RE_DEVICE_CHANNEL.test(ch)) this.answeredCh.set(ch, ext);
+      if (state === 'Up' && isDeviceChannel(ch)) this.answeredCh.set(ch, ext);
     }
+    // Agent and carrier legs alike (a trunk channel names no extension).
+    if (state === 'Up') this.noteLegUp(ch);
 
     const callerExt = this.destch2ext.get(ch) ?? null;
     if (callerExt) {
@@ -2217,14 +2549,77 @@ export class AMIExtensionsMonitor {
     }
   }
 
+  /**
+   * Per answered PJSIP leg: when it answered, and its codec / media / signalling address read
+   * from Asterisk a few seconds later (ICE has picked its pair by then). Saved with the leg's
+   * RTPAUDIOQOS at hangup, then dropped.
+   */
+  private readonly legMedia = new Map<string, LegMedia>();
+
+  /** Remember the answer time and, after LEG_PROBE_DELAY_MS, read the leg's codec and addresses. */
+  private noteLegUp(ch: string): void {
+    if (!qosLegOfChannel(ch) || this.legMedia.has(ch)) return;
+    if (this.legMedia.size > LEG_MEDIA_MAX) {
+      const cutoff = Date.now() - LEG_MEDIA_TTL_MS;
+      for (const [k, m] of this.legMedia) if (m.upAt < cutoff) this.legMedia.delete(k);
+    }
+    const entry: LegMedia = { upAt: Date.now(), codec: null, media_addr: null, signal_addr: null };
+    this.legMedia.set(ch, entry);
+    const t = setTimeout(() => {
+      void this.probeLeg(ch, entry);
+    }, LEG_PROBE_DELAY_MS);
+    t.unref();
+  }
+
+  private async probeLeg(ch: string, entry: LegMedia): Promise<void> {
+    const read = async (variable: string): Promise<string | null> => {
+      const resp = await this.sendAsync('Getvar', { Channel: ch, Variable: variable }, 1);
+      if (resp === null || !/Response:\s*Success/i.test(resp)) return null;
+      const m = /^Value:\s*(.*)$/im.exec(resp);
+      return m && m[1].trim() ? m[1].trim() : null;
+    };
+    try {
+      const codec = await read('CHANNEL(audionativeformat)');
+      if (codec === null) return; // hung up before the probe
+      // "(opus)" or "(ulaw|alaw)": keep the first (the one in use) as the raw format name.
+      entry.codec = codec.replace(/[()]/g, '').split('|')[0].trim() || null;
+      entry.media_addr = await read('CHANNEL(rtp,dest)');
+      entry.signal_addr = await read('CHANNEL(pjsip,remote_addr)');
+    } catch (e) {
+      log.debug('Leg probe of %s failed: %s', ch, e);
+    }
+  }
+
+  /** Store one PJSIP leg's RTPAUDIOQOS as an agent or carrier leg (fire-and-forget). */
+  private recordLegQos(p: AmiMessage, ch: string, val: string): void {
+    const leg = qosLegOfChannel(ch);
+    const linkedid = dget(p, 'Linkedid', '');
+    const uniqueid = dget(p, 'Uniqueid', '');
+    if (!leg || !linkedid || !uniqueid || !val.startsWith('ssrc=')) return;
+    const media = this.legMedia.get(ch) ?? null;
+    void dbm.saveCallLegQos({
+      linkedid, uniqueid, channel: ch, leg: leg.leg, extension: leg.extension, qos: val,
+      codec: media?.codec ?? null,
+      media_addr: media?.media_addr ?? null,
+      signal_addr: media?.signal_addr ?? null,
+      connected_seconds: media ? Math.max(0, Math.round((Date.now() - media.upAt) / 1000)) : null,
+    });
+  }
+
   evVarSet(p: AmiMessage, _ts: string): void {
     const ch = dget(p, 'Channel', '');
     const variable = dget(p, 'Variable', '');
     const val = dget(p, 'Value', '');
+    // chan_pjsip sets the channel's own RTPAUDIOQOS once, as that leg hangs up: keep it per leg
+    // (the CDR userfield only ever holds whichever leg hung up first).
+    if (variable === 'RTPAUDIOQOS') {
+      this.recordLegQos(p, ch, val);
+      return;
+    }
     if (!DIALED_VARS.has(variable.toUpperCase())) return;
     const ext = this.resolveExt(ch);
-    if (ext && val && val !== ext && meaningful(val)) {
-      const info = this.callInfo(ext);
+    const info = ext && val && val !== ext && meaningful(val) ? this.callEntry(ext, ch, this.lidOf(p, ch), 'touch') : null;
+    if (info) {
       if (!info['original_destination']) {
         info['original_destination'] = val;
         info['exten'] = val;
@@ -2449,7 +2844,8 @@ export class AMIExtensionsMonitor {
 
     const agentExt = this.agentExtOf(agentMember, agentChannel);
     if (!agentExt) return;
-    const agentInfo = this.callInfo(agentExt);
+    // A queue ringing an agent who is talking (ringinuse) is a new call: theirs steps aside.
+    const agentInfo = this.callEntry(agentExt, agentChannel, linkedid || this.ch2linkedid.get(agentChannel) || '', 'start')!;
     if (meaningful(callerid)) {
       agentInfo['caller'] = callerid;
       agentInfo['queue_caller'] = callerid;
@@ -2475,7 +2871,7 @@ export class AMIExtensionsMonitor {
 
     const agentExt = this.agentExtOf(agentMember, agentChannel);
     if (agentExt) {
-      const agentInfo = this.activeCalls.get(agentExt);
+      const agentInfo = this.callEntry(agentExt, agentChannel, linkedid || this.ch2linkedid.get(agentChannel) || '', 'find');
       if (agentInfo && truthyObj(agentInfo)) {
         agentInfo['dialstatus'] = 'ANSWER';
         agentInfo['queue_answered'] = true;
@@ -2900,6 +3296,11 @@ export class AMIExtensionsMonitor {
     this.queueReconcileTimer = setInterval(() => {
       if (!this.connected || !this.running) return;
       this.reconcileQueueEntries().catch((e) => log.debug('queue reconcile: %s', errText(e)));
+      // Every third tick (30 s), and only with calls on screen: one Status read.
+      this.reconcileTicks += 1;
+      if (this.activeCalls.size && this.reconcileTicks % 3 === 0) {
+        this.pruneStaleCalls().catch((e) => log.debug('stale-call prune: %s', errText(e)));
+      }
     }, QUEUE_RECONCILE_INTERVAL * 1000);
     this.queueReconcileTimer.unref();
   }
@@ -2907,6 +3308,153 @@ export class AMIExtensionsMonitor {
   stopQueueReconcile(): void {
     if (this.queueReconcileTimer) clearInterval(this.queueReconcileTimer);
     this.queueReconcileTimer = null;
+    for (const t of this.transferResyncTimers) clearTimeout(t);
+    this.transferResyncTimers = [];
+  }
+
+  /**
+   * Drop active-call entries whose channel Asterisk no longer lists. A transfer done on a desk
+   * phone can end a leg without the Hangup this tracker expects (masquerades, Local-channel
+   * optimisation), and the extension then showed a call that was over until AMI reconnected.
+   * Only entries older than STALE_CALL_MIN_AGE_SECS: a channel created while Status was
+   * answering is not in the list yet.
+   */
+  async pruneStaleCalls(now: Date = new Date()): Promise<string[]> {
+    const msgs = await this.sendActionWithEvents('Status', null, 'StatusComplete');
+    if (!msgs || !msgs.length || !/Success/i.test(msgs[0]['Response'] || '')) return [];
+    const live = new Set<string>();
+    const liveExts = new Set<string>();
+    for (const m of msgs.slice(1)) {
+      if (m['Event'] !== 'Status' || !m['Channel']) continue;
+      live.add(m['Channel']);
+      const e = extFromChannel(m['Channel']);
+      if (e) liveExts.add(e);
+    }
+    const pruned: string[] = [];
+    const gone: string[] = [];
+    for (const [ext, info] of [...this.activeCalls]) {
+      const ch = pyStr(info['channel'] || '');
+      // The extension still has a live channel (renamed, or a second call): not stale.
+      if (!ch || live.has(ch) || liveExts.has(ext)) continue;
+      const started = info['start_time'] instanceof Date ? info['start_time'].getTime() : now.getTime();
+      if (now.getTime() - started < STALE_CALL_MIN_AGE_SECS * 1000) continue;
+      this.activeCalls.delete(ext);
+      if (!info['ended']) this.parkEndedCall(ext, info);
+      this.ch2ext.delete(ch);
+      this.answeredCh.delete(ch);
+      pruned.push(ext);
+      gone.push(ch);
+    }
+    for (const [ext, list] of [...this.heldCalls]) {
+      const keep = list.filter((h) => {
+        const ch = pyStr(h['channel'] || '');
+        const started = h['start_time'] instanceof Date ? h['start_time'].getTime() : now.getTime();
+        return live.has(ch) || now.getTime() - started < STALE_CALL_MIN_AGE_SECS * 1000;
+      });
+      for (const h of list) {
+        if (keep.includes(h)) continue;
+        const ch = pyStr(h['channel'] || '');
+        this.parkEndedCall(ext, { ...h, ended: true, state: 'Down' });
+        this.answeredCh.delete(ch);
+        pruned.push(ext);
+        gone.push(ch);
+      }
+      if (keep.length) this.heldCalls.set(ext, keep);
+      else this.heldCalls.delete(ext);
+    }
+    if (pruned.length) {
+      log.info('Stale call entries dropped (channel gone): %s', pruned.join(', '));
+      await this.announceCallChanges(gone);
+    }
+    return pruned;
+  }
+
+  /**
+   * Tell the event callbacks (agent presence, the live-state broadcaster) that calls ended
+   * without an AMI event: a resync or a prune changed active_calls, and the browser only hears
+   * of a change when an event comes through. One synthetic Hangup per channel that is gone,
+   * else one channel-less nudge so the broadcaster still sends the corrected state.
+   */
+  private async announceCallChanges(goneChannels: string[]): Promise<void> {
+    const events: AmiMessage[] = goneChannels.length
+      ? goneChannels.map((ch) => ({ Event: 'Hangup', Channel: ch, Synthetic: 'resync' }))
+      : [{ Event: 'Newstate', Synthetic: 'resync' }];
+    for (const p of events) {
+      for (const callback of [...this.eventCallbacks]) {
+        try {
+          const r = callback(p);
+          if (r instanceof Promise) await r;
+        } catch (e) {
+          log.debug('resync callback failed: %s', errText(e));
+        }
+      }
+    }
+  }
+
+  /** The extensions on the channels an AMI transfer event names. */
+  transferEventExts(p: AmiMessage): string[] {
+    const keys = ['TransfererChannel', 'TransfereeChannel', 'OrigTransfererChannel', 'SecondTransfererChannel',
+      'TransferTargetChannel'];
+    const out = new Set<string>();
+    for (const k of keys) {
+      const ext = extFromChannel(p[k] || '');
+      if (ext) out.add(ext);
+    }
+    return [...out];
+  }
+
+  /**
+   * A transfer (blind or attended, from any phone): who talks to whom changed under the
+   * tracker, which follows Dial / Bridge / Hangup per extension. Re-read the live channels
+   * from Asterisk shortly after, so the Active Calls rows show the new far end and no leg the
+   * transfer ended is left behind.
+   */
+  /**
+   * The phone `ch` was moved to `to` (a blind transfer, or OpDesk's Redirect): from now on its
+   * extension's card names `to` as the far end, not the party the call started with.
+   * `from`, the extension that handed it over, is remembered so the resync after a transfer
+   * doesn't take its stale connected line for the new party.
+   */
+  noteTransferredTo(ch: string, to: string, from: string | null = null): void {
+    if (!ch || !meaningful(to) || !isDeviceChannel(ch)) return;
+    const ext = extFromChannel(ch);
+    if (!ext || ext === to) return;
+    const info = this.callEntry(ext, ch, this.ch2linkedid.get(ch) || '', 'find');
+    if (!info || info['ended']) return;
+    info['transferred_to'] = to;
+    if (from && from !== ext) info['transferred_from'] = from;
+    log.info(`🔁 ${ext}: transferred, now with ${to}`);
+  }
+
+  private onTransfer(p: AmiMessage): void {
+    for (const ext of this.transferEventExts(p)) this.transferredExts.add(ext);
+    log.info('📞 %s (%s): resyncing active calls', p['Event'] || 'Transfer', p['Result'] || 'no result');
+    for (const t of this.transferResyncTimers) clearTimeout(t);
+    this.transferResyncTimers = TRANSFER_RESYNC_DELAYS.map((secs, i) => {
+      const t = setTimeout(() => {
+        if (!this.connected || !this.running) return;
+        const before = new Set(this.answeredCh.keys());
+        this.syncActiveCalls()
+          .then(() => this.announceCallChanges([...before].filter((ch) => !this.answeredCh.has(ch))))
+          .catch((e) => log.debug('transfer resync: %s', errText(e)))
+          .finally(() => { if (i === TRANSFER_RESYNC_DELAYS.length - 1) this.transferredExts.clear(); });
+      }, secs * 1000);
+      t.unref();
+      return t;
+    });
+  }
+
+  evBlindTransfer(p: AmiMessage): void {
+    // The transferee now talks to the dialled destination. Its connected line can keep naming
+    // the transferer, who left (a transfer to an IVR, voicemail or other app sends none).
+    if (/success/i.test(p['Result'] || '')) {
+      this.noteTransferredTo(p['TransfereeChannel'] || '', p['Extension'] || '', extFromChannel(p['TransfererChannel'] || ''));
+    }
+    this.onTransfer(p);
+  }
+
+  evAttendedTransfer(p: AmiMessage): void {
+    this.onTransfer(p);
   }
 
   /**
@@ -3010,6 +3558,8 @@ export class AMIExtensionsMonitor {
     const resp = await this.sendAsync('Redirect', { Channel: ch, Exten: destination, Context: ctx, Priority: opts.priority || '1' });
     if (resp && resp.includes('Response: Success')) {
       log.info(`🔁 Transfer requested: ${ext} -> ${destination} in ${ctx} (channel ${ch})`);
+      // A Redirect raises no transfer event: the moved phone's card learns its new party here.
+      this.noteTransferredTo(ch, destination, opts.owner ?? null);
       return true;
     }
     log.error(`❌ Transfer failed for ${ext} -> ${destination}: ${dget(parse(resp || ''), 'Message', 'Unknown error')}`);
@@ -3065,7 +3615,7 @@ export class AMIExtensionsMonitor {
   // ------------------------------------------------------------------
   // Supervisor: listen / whisper / barge
   // ------------------------------------------------------------------
-  async chanspy(supervisor: string, target: string, options: string, label: string): Promise<boolean> {
+  async chanspy(supervisor: string, target: string, options: string, label: string, supervisorUserId: number | null = null): Promise<boolean> {
     if (!this.connected) return false;
     await this.syncActiveCalls();
     const ch = await this.getActiveChannel(target);
@@ -3106,6 +3656,7 @@ export class AMIExtensionsMonitor {
           targetLinkedid,
           targetExtension: target,
           supervisorExtension: supervisor,
+          supervisorUserId,
           mode,
           spyUniqueid: spyId,
         });
@@ -3123,18 +3674,18 @@ export class AMIExtensionsMonitor {
     return false;
   }
 
-  listenToCall(supervisor: string, target: string): Promise<boolean> {
-    return this.chanspy(supervisor, target, 'qsE', 'Listen');
+  listenToCall(supervisor: string, target: string, supervisorUserId: number | null = null): Promise<boolean> {
+    return this.chanspy(supervisor, target, 'qsE', 'Listen', supervisorUserId);
   }
 
-  async whisperToCall(supervisor: string, target: string): Promise<boolean> {
-    const ok = await this.chanspy(supervisor, target, 'qwsE', 'Whisper');
+  async whisperToCall(supervisor: string, target: string, supervisorUserId: number | null = null): Promise<boolean> {
+    const ok = await this.chanspy(supervisor, target, 'qwsE', 'Whisper', supervisorUserId);
     if (ok) log.info('   (Agent hears you; caller does not)');
     return ok;
   }
 
-  async bargeIntoCall(supervisor: string, target: string): Promise<boolean> {
-    const ok = await this.chanspy(supervisor, target, 'qBsE', 'Barge');
+  async bargeIntoCall(supervisor: string, target: string, supervisorUserId: number | null = null): Promise<boolean> {
+    const ok = await this.chanspy(supervisor, target, 'qBsE', 'Barge', supervisorUserId);
     if (ok) log.info('   (Both parties can hear you)');
     return ok;
   }

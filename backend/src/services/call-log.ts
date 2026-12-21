@@ -22,7 +22,9 @@
 import * as dbm from '../db/db-manager';
 import { decodeCursor, encodeCursor } from '../db/pool';
 import type { Row, SqlValue } from '../db/pool';
-import { pyStr } from '../core/logger';
+import { getLogger, pyStr } from '../core/logger';
+import { isTrunkChannel } from '../core/pbx-trunks';
+import { fullQueuesOf, inScopeAt } from '../core/scope';
 import { addSeconds, floorDiv, isoformat, pyInt, pyMod, pyRound, truthy } from '../core/py';
 import {
   ANSWERED,
@@ -38,6 +40,8 @@ import {
   ANSWERED_BY_SYSTEM,
 } from './call-outcomes';
 import { getRecordingPath } from './recording';
+
+const log = getLogger('services.call_log');
 
 // Re-exported: analytics / ami / crm import the vocabulary from here, as they did from
 // call_log.py.
@@ -367,9 +371,14 @@ export function classifyCdrDirection(cdr: Row): string {
   const isPstn = (n: string) => /^\+?\p{Nd}{7,15}$/u.test(n);
   const isFeature = (n: string) => /^\*\p{Nd}+$/u.test(n);
 
-  const srcExt = isExt(src);
+  // An outbound call's src is often the trunk's caller ID (FreePBX rewrites it), not the
+  // extension: the origin channel (PJSIP/1001-...) still names who placed the call.
+  // A trunk named with digits (SIP/4321-...) looks like an extension's channel but is not one.
+  const originCh = pyStr(dgetOr(cdr, 'channel', ''));
+  const viaExtChannel = !isExt(src) && !isTrunkChannel(originCh) && EXT_CHANNEL.test(originCh);
+  const srcExt = isExt(src) || viaExtChannel;
   const dstExt = isExt(dst);
-  const srcPstn = isPstn(src);
+  const srcPstn = isPstn(src) && !viaExtChannel;
   const dstPstn = isPstn(dst);
 
   // Vote 1: Context (weight 4). Incoming keywords include any IVR.
@@ -396,9 +405,12 @@ export function classifyCdrDirection(cdr: Row): string {
   if (trunkIndicators.some((x) => channel.includes(x))) votes.IN += 2;
   if (trunkIndicators.some((x) => dstchannel.includes(x))) votes.OUT += 2;
 
-  // Vote 4: Last app (weight 3-2)
+  // Vote 4: Last app (weight 3-2). lastapp is the outcome leg's, which is the member's Dial
+  // once a queue call is answered: a call whose first leg entered a queue is a queue call
+  // however it ended, so the queue summary and its drilldown count the same calls.
   const lastapp = pyStr(dgetOr(cdr, 'lastapp', '')).toLowerCase();
-  if (lastapp === 'queue' || lastapp === 'ivr' || lastapp === 'stasis') {
+  const firstApp = pyStr(dgetOr(cdr, 'first_lastapp', '')).toLowerCase();
+  if (lastapp === 'queue' || firstApp === 'queue' || lastapp === 'ivr' || lastapp === 'stasis') {
     votes.IN += 2;
   } else if (lastapp === 'page' || lastapp === 'chanspy' || lastapp === LOOPBACK_TEST_APP) {
     votes.INTERNAL += 3;
@@ -484,12 +496,16 @@ export function routeSide(route: unknown): string {
  * None there too, and analytics must not count the caller as an answering agent.
  */
 export function convertChannelToExtension(dstchannel: unknown, channel: unknown): string | null {
+  // An agent is an extension-length number on a channel that is not one of the PBX's trunks:
+  // a trunk named with digits (SIP/4321-...) or a Local helper channel carrying a whole dial
+  // string (Local/92010509999999@...) names no agent. Not "in today's extension list": a
+  // deleted extension's past calls keep their agent.
   const ext = (ch: unknown): string | null => {
-    if (!truthy(ch)) return null;
+    if (!truthy(ch) || isTrunkChannel(ch)) return null;
     const parts = String(ch).split('/');
     if (parts.length < 2) return null;
     const part = parts[1].split('@')[0].split('-')[0];
-    return isDigitStr(part) ? part : null;
+    return isDigitStr(part) && part.length >= 2 && part.length <= 6 ? part : null;
   };
   if (!truthy(dstchannel) || String(dstchannel).split('/').length < 2) return null;
   return ext(dstchannel) || ext(channel);
@@ -502,13 +518,25 @@ export const EXT_CHANNEL = /^(?:PJSIP|SIP|IAX2)\/(\p{Nd}{2,6})-/u;
 export const LOCAL_EXT_CHANNEL = /^Local\/(\p{Nd}{2,6})@/u;
 
 /**
+ * Who placed an outbound call, for Call History's From: the extension on the origin channel
+ * (PJSIP/1001-...). FreePBX rewrites `src` to the outbound route's or trunk's caller ID, so
+ * on many outbound calls `src` is the trunk's number, not the agent. Null when the origin
+ * channel is not an extension's (a Local channel, a trunk): `src` is then kept.
+ */
+export function originExtension(cdr: Row): string | null {
+  const ch = pyStr(dgetOr(cdr, 'channel', ''));
+  const m = isTrunkChannel(ch) ? null : EXT_CHANNEL.exec(ch);
+  return m ? m[1] : null;
+}
+
+/**
  * ['agent', ext] for an extension's channel -- its device, or the Local leg a queue or
  * follow-me rings it through --, ['customer', null] for a trunk, ['system', null] for any
  * other internal leg, [null, null] when there is no channel.
  */
 export function channelParty(ch: string | null | undefined): [string | null, string | null] {
   const s = ch || '';
-  const m = EXT_CHANNEL.exec(s) || LOCAL_EXT_CHANNEL.exec(s);
+  const m = (isTrunkChannel(s) ? null : EXT_CHANNEL.exec(s)) || LOCAL_EXT_CHANNEL.exec(s);
   if (m) return ['agent', m[1]];
   if (['PJSIP/', 'SIP/', 'IAX2/', 'DAHDI/'].some((p) => s.startsWith(p))) return ['customer', null];
   return s ? ['system', null] : [null, null];
@@ -693,10 +721,18 @@ export interface CallLogOptions {
   date?: string | null;
   dateFrom?: string | null;
   dateTo?: string | null;
-  allowedExtensions?: SqlValue[] | null;
+  allowedExtensions?: readonly SqlValue[] | null;
+  /** Queues whose calls are in scope too (a supervisor's), answered or not. */
+  allowedQueues?: readonly SqlValue[] | null;
   search?: string | null;
+  /** Exact Call ID (linkedid). */
+  callId?: string | null;
+  /** Exact Unique ID of any leg. */
+  uniqueId?: string | null;
   /** Leave out supervisors' ChanSpy calls (an agent's own history never shows them). */
   excludeSupervision?: boolean;
+  /** An agent's own history: no call a colleague answered after it rang them (see CallLogQuery). */
+  handledOnly?: boolean;
   /** 'desc' (newest first, the default) or 'asc'. */
   order?: 'asc' | 'desc' | null;
   /** Call History UI: resolve recording paths, agent names and flag/attach supervision. Default true. */
@@ -746,11 +782,19 @@ export function callLogRow(cdr: Row, facts: CelFacts | null | undefined): Row {
     ? callEndedBy(dget(cdr, 'channel'), dget(cdr, 'dstchannel'), facts as CelFacts, (Number(talk) || 0) > 0)
     : {};
 
+  // Outbound: From is the agent's extension, not the trunk caller ID FreePBX wrote into src.
+  const origin = callType === 'OUT' ? originExtension(cdr) : null;
+  // The trunk the call came in on (its first channel) or went out on (its last destination).
+  const trunk = callType === 'IN' ? trunkOfChannel(dget(cdr, 'channel'))
+    : callType === 'OUT' ? trunkOfChannel(dget(cdr, 'dstchannel')) : null;
+
   return {
     calldate: dget(cdr, 'calldate'),
-    src: dget(cdr, 'src'),
+    src: origin ?? dget(cdr, 'src'),
     dst: dget(cdr, 'dst'),
     phone_number: phoneNumber,
+    // The number the caller dialled (inbound), when the CDR records it.
+    did: callType === 'IN' ? (strOr(dget(cdr, 'did')) || null) : null,
     // The caller-ID name is the remote party's only on an inbound call.
     customer_name: resolveCustomerName(callType === 'IN' ? dget(cdr, 'cnam') : null, phoneNumber),
     duration: dget(cdr, 'duration'),
@@ -770,6 +814,9 @@ export function callLogRow(cdr: Row, facts: CelFacts | null | undefined): Row {
     app: dget(cdr, 'call_app'),
     ended_by: endedBy.ended_by ?? null,
     ended_by_agent: endedBy.ended_by_agent ?? null,
+    trunk,
+    // The Q.850 cause on the far end's channel (the callee's, else the caller's), from CEL.
+    hangup_cause: hangupCauseOf(facts, dget(cdr, 'dstchannel'), dget(cdr, 'channel')),
     call_journey_count: dget(cdr, 'call_journey_count'),
     linkedid: dget(cdr, 'linkedid'),
     uniqueid: dget(cdr, 'uniqueid'),
@@ -808,6 +855,13 @@ export async function enrichCallLogRows(rows: Row[], what: CallLogEnrichment): P
     for (const r of rows) r.agent_name = truthy(r.extension) ? dget(names, pyStr(r.extension)) : null;
   }
   const linkedids = rows.filter((c) => truthy(dget(c, 'linkedid'))).map((c) => pyStr(c.linkedid));
+  if (what.recordings && linkedids.length) {
+    // Each RTP leg's own quality figures (agent and carrier apart), one query for the page.
+    // Empty for calls from before they were recorded: the QoS column (the CDR userfield,
+    // whichever leg hung up first) is all there is for those.
+    const legs = await dbm.getCallLegQosByLinkedids(linkedids);
+    for (const r of rows) r.qos_legs = truthy(dget(r, 'linkedid')) && !r.recording_hidden && !r.masked ? legs[pyStr(r.linkedid)] ?? [] : [];
+  }
   if (what.supervision && linkedids.length) {
     const keys = [...linkedids, ...rows.filter((c) => truthy(dget(c, 'uniqueid'))).map((c) => pyStr(c.uniqueid))];
     const spyByKey: Record<string, Row> = (await dbm.getSupervisionBySpyKeys(keys)) || {};
@@ -865,8 +919,12 @@ export async function callLog(opts: CallLogOptions = {}): Promise<Row[]> {
     dateFrom: opts.dateFrom ?? null,
     dateTo: opts.dateTo ?? null,
     allowedExtensions: opts.allowedExtensions ?? null,
+    allowedQueues: opts.allowedQueues ?? null,
     search: opts.search ?? null,
+    callId: opts.callId ?? null,
+    uniqueId: opts.uniqueId ?? null,
     excludeSupervision: opts.excludeSupervision ?? false,
+    handledOnly: opts.handledOnly ?? false,
     order: opts.order ?? null,
   });
 
@@ -875,7 +933,71 @@ export async function callLog(opts: CallLogOptions = {}): Promise<Row[]> {
     withOutcomes && linkedids.length ? await dbm.celHangupsByLinkedid(linkedids) : {};
 
   const result = rows.map((cdr) => callLogRow(cdr, dget(celByLinkedid, pyStr(dget(cdr, 'linkedid')))));
+  await maskOtherTeamsCalls(result, opts.allowedExtensions ?? null, opts.allowedQueues ?? null);
+  await hideOthersRecordings(result, opts.allowedExtensions ?? null, opts.allowedQueues ?? null);
   return enrichCallLogRows(result, { recordings: enrich, names: enrich, supervision: withSupervision });
+}
+
+/** The fields that say who called and who answered, blanked on a masked row. */
+const MASKED_FIELDS = ['src', 'phone_number', 'customer_name', 'did', 'extension', 'agent_name', 'recording_file', 'recording_path', 'QoS', 'ended_by_agent'];
+
+/**
+ * A call that entered a queue the viewer has only through their group (a shared queue), and
+ * that an agent outside their scope answered, is another team's call: it stays in the list
+ * and in every count, but without the caller, the agent or the recording (`masked: true`).
+ * Unanswered and abandoned calls of the queue stay whole; so does a directly granted queue.
+ */
+export async function maskOtherTeamsCalls(rows: Row[], exts: readonly SqlValue[] | null, queues: readonly SqlValue[] | null): Promise<void> {
+  if (exts === null || !queues || !queues.length) return;
+  const full = fullQueuesOf(queues);
+  if (full === null) return;
+  const candidates = rows.filter(
+    (r) => r.status === ANSWERED && !full.includes(pyStr(r.dst)) && inScopeAt(queues, pyStr(r.dst), r.calldate) && !inScopeAt(exts, pyStr(r.extension), r.calldate),
+  );
+  if (!candidates.length) return;
+  let ours = new Set<string>();
+  try {
+    ours = await dbm.linkedidsWithExtensions(candidates.map((r) => pyStr(r.linkedid)).filter(Boolean), exts);
+  } catch (e) {
+    log.warning('Could not check shared-queue calls; they are masked: %s', e);
+  }
+  for (const r of candidates) {
+    if (ours.has(pyStr(r.linkedid))) continue;
+    for (const k of MASKED_FIELDS) if (k in r) r[k] = null;
+    r.masked = true;
+  }
+}
+
+/** What a viewer who only rang on a call loses: the conversation, never the call itself. */
+const RECORDING_FIELDS = ['recording_file', 'recording_path', 'QoS'];
+
+/**
+ * A call one of the viewer's extensions only RANG on (a queue's ring-all, a ring group) and
+ * someone outside their scope answered stays in their history, as a ring they missed, but its
+ * recording, voice analysis and call quality are the answering agent's: removed here
+ * (`recording_hidden: true`), as core/scope.recordingVisible refuses them. A call one of their
+ * extensions answered, at any point, keeps everything (a transfer stays whole), and so does a
+ * call through a queue granted to them directly.
+ */
+export async function hideOthersRecordings(rows: Row[], exts: readonly SqlValue[] | null, queues: readonly SqlValue[] | null): Promise<void> {
+  if (exts === null) return;
+  const full = queues && queues.length ? fullQueuesOf(queues) : [];
+  const fullGrant = (r: Row) => !!queues && inScopeAt(queues, pyStr(r.dst), r.calldate) && (full === null || full.includes(pyStr(r.dst)));
+  const candidates = rows.filter(
+    (r) => r.status === ANSWERED && !r.masked && !inScopeAt(exts, pyStr(r.extension), r.calldate) && !fullGrant(r),
+  );
+  if (!candidates.length) return;
+  let answered = new Set<string>();
+  try {
+    answered = await dbm.linkedidsWithExtensions(candidates.map((r) => pyStr(r.linkedid)).filter(Boolean), exts, { answered: true });
+  } catch (e) {
+    log.warning('Could not check who answered; their recordings are hidden: %s', e);
+  }
+  for (const r of candidates) {
+    if (answered.has(pyStr(r.linkedid))) continue;
+    for (const k of RECORDING_FIELDS) if (k in r) r[k] = null;
+    r.recording_hidden = true;
+  }
 }
 
 // ===========================================================================
@@ -887,6 +1009,40 @@ export async function callLog(opts: CallLogOptions = {}): Promise<Row[]> {
 // the whole window and slices it. The CSV export's cap, for the same reason.
 export const CALL_LOG_SCAN_MAX = 50_000;
 
+/** 'PJSIP/vodafone-0000002a' -> 'vodafone': a trunk's name; null for an extension, a Local
+ *  channel or none. A known trunk is named even when its name is all digits (SIP/4321-...). */
+export function trunkOfChannel(channel: unknown): string | null {
+  const m = /^(PJSIP|SIP|IAX2|DAHDI)\/(.+)-[0-9a-f]+(?:;\d+)?$/i.exec(strOr(channel));
+  if (!m) return null;
+  if (/^\d+$/.test(m[2]) && !isTrunkChannel(channel)) return null;
+  return m[2];
+}
+
+/** The hangup cause CEL recorded for the first of these channels that has one. */
+export function hangupCauseOf(facts: CelFacts | null | undefined, ...channels: unknown[]): string | null {
+  if (!truthy(facts)) return null;
+  for (const ch of channels) {
+    const cause = strOr(dget(dget(facts as CelFacts, strOr(ch)) || {}, 'cause'));
+    if (cause && cause !== '0') return cause;
+  }
+  return null;
+}
+
+/** An inclusive [min, max] in seconds; either end may be open. */
+export interface SecsRange { min?: number | null; max?: number | null }
+
+const inRange = (v: unknown, r: SecsRange | null | undefined): boolean => {
+  if (!r || (r.min == null && r.max == null)) return true;
+  const n = Number(v) || 0;
+  return (r.min == null || n >= r.min) && (r.max == null || n <= r.max);
+};
+
+/** Seconds the caller waited before an answer, or before giving up (inbound only). */
+export function callWaitSecs(r: Row): number {
+  const duration = Number(r.duration) || 0;
+  return r.status === ANSWERED ? Math.max(0, duration - (Number(r.talk) || 0)) : duration;
+}
+
 /** Call History's table filters; each a set of accepted values, null = any. */
 export interface CallLogFilters {
   /** Call statuses (CALL_OUTCOMES). */
@@ -897,10 +1053,33 @@ export interface CallLogFilters {
   app?: ReadonlySet<string> | null;
   /** Routes (inbound_queue, ...) or route sides (inbound / outbound / internal). */
   route?: ReadonlySet<string> | null;
+  /** The DID an inbound call came in on (exact). */
+  did?: ReadonlySet<string> | null;
+  /** The queue a queue call entered. */
+  queue?: ReadonlySet<string> | null;
+  /** The trunk the call used. */
+  trunk?: ReadonlySet<string> | null;
+  /** Q.850 hangup causes. */
+  hangupCause?: ReadonlySet<string> | null;
+  /** Who ended the call: agent / customer / system / unknown (not recorded). */
+  endedBy?: ReadonlySet<string> | null;
+  /** The extension the call is credited to (exact). */
+  agent?: ReadonlySet<string> | null;
+  /** Part of the outside number (caller or destination); digits only are compared. */
+  number?: string | null;
+  /** true = recorded calls only, false = calls without a recording. */
+  hasRecording?: boolean | null;
+  duration?: SecsRange | null;
+  talk?: SecsRange | null;
+  wait?: SecsRange | null;
 }
 
+const rangeSet = (r: SecsRange | null | undefined) => Boolean(r && (r.min != null || r.max != null));
+
 export function hasCallLogFilters(f: CallLogFilters | null | undefined): boolean {
-  return Boolean(f && (f.status?.size || f.callType?.size || f.app?.size || f.route?.size));
+  return Boolean(f && (f.status?.size || f.callType?.size || f.app?.size || f.route?.size
+    || f.did?.size || f.queue?.size || f.trunk?.size || f.hangupCause?.size || f.endedBy?.size || f.agent?.size
+    || f.number || f.hasRecording != null || rangeSet(f.duration) || rangeSet(f.talk) || rangeSet(f.wait)));
 }
 
 /** Whether one built Call History row passes the table filters. */
@@ -910,6 +1089,20 @@ export function matchesCallLogFilters(r: Row, f: CallLogFilters | null | undefin
   if (f.callType?.size && !f.callType.has(strOr(r.call_type).toUpperCase())) return false;
   if (f.app?.size && !f.app.has(strOr(r.app).toLowerCase())) return false;
   if (f.route?.size && !f.route.has(strOr(r.route)) && !f.route.has(routeSide(r.route))) return false;
+  if (f.did?.size && !f.did.has(strOr(r.did))) return false;
+  if (f.queue?.size && !(strOr(r.app) === 'queue' && f.queue.has(strOr(r.dst)))) return false;
+  if (f.trunk?.size && !f.trunk.has(strOr(r.trunk).toLowerCase())) return false;
+  if (f.hangupCause?.size && !f.hangupCause.has(strOr(r.hangup_cause))) return false;
+  if (f.endedBy?.size && !f.endedBy.has(strOr(r.ended_by) || 'unknown')) return false;
+  if (f.agent?.size && !f.agent.has(strOr(r.extension))) return false;
+  if (f.number) {
+    const want = f.number.replace(/\D/g, '');
+    const nums = [r.phone_number, r.src, r.dst].map((v) => strOr(v).replace(/\D/g, ''));
+    if (want && !nums.some((n) => n.includes(want))) return false;
+  }
+  if (f.hasRecording != null && Boolean(strOr(r.recording_file)) !== f.hasRecording) return false;
+  if (!inRange(r.duration, f.duration) || !inRange(r.talk, f.talk)) return false;
+  if (rangeSet(f.wait) && (r.call_type !== 'IN' || !inRange(callWaitSecs(r), f.wait))) return false;
   return true;
 }
 
@@ -949,8 +1142,12 @@ export async function callLogPage(
     dateFrom: opts.dateFrom ?? null,
     dateTo: opts.dateTo ?? null,
     allowedExtensions: opts.allowedExtensions ?? null,
+    allowedQueues: opts.allowedQueues ?? null,
     search: opts.search ?? null,
+    callId: opts.callId ?? null,
+    uniqueId: opts.uniqueId ?? null,
     excludeSupervision: opts.excludeSupervision ?? false,
+    handledOnly: opts.handledOnly ?? false,
   };
   const limit = opts.limit ?? 100;
   const order = opts.order === 'asc' ? 'asc' : 'desc';

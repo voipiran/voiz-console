@@ -4,19 +4,22 @@ import {
   ArrowUpDown, Phone, Download, Play, Pause,
   Loader2, BarChart3, Route,
   PhoneIncoming, PhoneOutgoing, ListOrdered, PhoneCall, Share2, PhoneOff, PhoneMissed,
-  Activity, History, ArrowLeftRight, ArrowUpRight, ArrowDownLeft, Gauge, RefreshCw,
-  Ear, Mic, MicOff, Users, Music, Clock, Copy, Check, Lock, ListTree, FileDown,
-  Star, CheckCircle2, AlertTriangle, XCircle, type LucideIcon,
+  Activity, History, ArrowLeftRight, Gauge, RefreshCw,
+  Ear, Mic, MicOff, Users, Music, Clock, Copy, Check, Lock, ListTree, AlertTriangle, SlidersHorizontal,
 } from 'lucide-react';
 import {
   Modal, Dropdown, SearchInput, Alert, Pagination, Page, Toolbar, Table, EmptyState,
-  Badge, Loading, type Column, type DropdownOption,
+  Badge, Loading, PlaybackSpeed, type Column, type DropdownOption,
 } from './ui';
-import type { CallLogRecord, QoSData, CallJourneyEvent } from '../types';
+import { ExportButtons } from './ExportButtons';
+import type { CallLogRecord, CallJourneyEvent } from '../types';
+import {
+  CallAdvancedSearch, advancedParams, advancedSpansHistory, countAdvanced, hangupCauseLabel, type AdvancedFilters,
+} from './CallAdvancedSearch';
+import { buildQosReport, parseAsteriskQos } from '../lib/asteriskQos';
+import { CallQosReport } from './CallQosReport';
 import { fetchWithAuth, getUser, RecordingFetchError } from '../auth';
-import { downloadObjectUrl, useRecordingBlob } from '../hooks/useRecordingBlob';
-import { downloadWithAuth } from '../lib/download';
-import { messageOf } from '../lib/api';
+import { downloadRecordingUrl, useRecordingLink } from '../hooks/useRecordingLink';
 import { PageRange } from './PageRange';
 import type { DateRange } from './analyticsUtils';
 import { fmtTimer } from '../lib/format';
@@ -57,7 +60,8 @@ function endedByLabel(
   return null;
 }
 
-function formatCallDate(dateStr: string, t: TFunction): { date: string; time: string } {
+/** "Today 10:20", "Yesterday 09:05", "Dec 1 14:30": Call History's date, shared with Recordings. */
+export function formatCallDate(dateStr: string, t: TFunction): { date: string; time: string } {
   const d = new Date(dateStr);
   const now = new Date();
   const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
@@ -81,103 +85,10 @@ function formatCallDate(dateStr: string, t: TFunction): { date: string; time: st
   return { date: dateLabel, time: timeLabel };
 }
 
-function parseQoS(raw: string | null): QoSData | null {
-  if (!raw || !raw.startsWith('QoS:')) return null;
-  try {
-    // Format: QoS:ssrc=..;themssrc=..;lp=..;rxjitter=..;rxcount=..;txjitter=..;txcount=..;rlp=..;rtt=..;rxmes=..;txmes=..,Caller:1234
-    const parts = raw.split(',');
-    const qosPart = parts[0].replace('QoS:', '');
-    const callerPart = parts.find(p => p.startsWith('Caller:'));
-
-    const metrics: Record<string, string> = {};
-    qosPart.split(';').forEach(pair => {
-      const [k, v] = pair.split('=');
-      if (k && v !== undefined) metrics[k.trim()] = v.trim();
-    });
-
-    return {
-      rxJitter: metrics.rxjitter ? parseFloat(metrics.rxjitter) : null,
-      txJitter: metrics.txjitter ? parseFloat(metrics.txjitter) : null,
-      rxPackets: metrics.rxcount ? parseInt(metrics.rxcount) : null,
-      txPackets: metrics.txcount ? parseInt(metrics.txcount) : null,
-      rxLoss: metrics.rlp ? parseFloat(metrics.rlp) : (metrics.lp ? parseFloat(metrics.lp) : null),
-      txLoss: metrics.lp ? parseFloat(metrics.lp) : null,
-      rxMes: metrics.rxmes ? parseFloat(metrics.rxmes) : null,
-      txMes: metrics.txmes ? parseFloat(metrics.txmes) : null,
-      rtt: metrics.rtt ? parseFloat(metrics.rtt) : null,
-      caller: callerPart ? callerPart.replace('Caller:', '').trim() : null,
-      raw,
-    };
-  } catch {
-    return null;
-  }
-}
-
-// Normalize MES to ensure it's within 0-100 range
-function normalizeMesTo100(mes: number | null): number | null {
-  if (mes === null) return null;
-  return Math.max(0, Math.min(100, mes));
-}
-
-/** A QoS figure's verdict. Painted with the matching `u-fg-*` utility, never an inline colour. */
-type Quality = 'success' | 'warning' | 'danger' | 'muted';
-
-function getMesLabel(mes: number | null, t: TFunction): { Icon: LucideIcon | null; label: string; quality: Quality } {
-  const normalized = normalizeMesTo100(mes);
-  if (normalized === null) return { Icon: null, label: t('callLog.na'), quality: 'muted' };
-  if (normalized >= 80) return { Icon: Star, label: t('callLog.audioQuality.excellent'), quality: 'success' };
-  if (normalized >= 72) return { Icon: CheckCircle2, label: t('callLog.audioQuality.good'), quality: 'success' };
-  if (normalized >= 60) return { Icon: AlertTriangle, label: t('callLog.audioQuality.fair'), quality: 'warning' };
-  return { Icon: XCircle, label: t('callLog.audioQuality.poor'), quality: 'danger' };
-}
-
-function getJitterQuality(jitter: number | null): Quality {
-  if (jitter === null) return 'muted';
-  if (jitter < 20) return 'success';
-  if (jitter < 50) return 'warning';
-  return 'danger';
-}
-
-function getLossQuality(loss: number | null): Quality {
-  if (loss === null) return 'muted';
-  if (loss < 1) return 'success';
-  if (loss < 5) return 'warning';
-  return 'danger';
-}
-
-function calculateLostPackets(lossPercent: number | null, totalPackets: number | null): number | null {
-  if (lossPercent === null || totalPackets === null) return null;
-  return Math.round((lossPercent / 100) * totalPackets);
-}
-
-function getOverallScore(qos: QoSData, t: TFunction): { label: string; quality: Quality; color: string } {
-  const scores: number[] = [];
-  const rxNormalized = normalizeMesTo100(qos.rxMes);
-  const txNormalized = normalizeMesTo100(qos.txMes);
-  if (rxNormalized !== null) scores.push(rxNormalized);
-  if (txNormalized !== null) scores.push(txNormalized);
-  if (scores.length === 0) return { label: t('callLog.na'), quality: 'muted', color: 'var(--text-muted)' };
-  const avg = scores.reduce((a, b) => a + b, 0) / scores.length;
-  if (avg >= 80) return { label: t('callLog.score.high'), quality: 'success', color: 'var(--accent-success)' };
-  if (avg >= 60) return { label: t('callLog.score.medium'), quality: 'warning', color: 'var(--accent-warning)' };
-  return { label: t('callLog.score.low'), quality: 'danger', color: 'var(--accent-danger)' };
-}
-
-function getAudioSummary(qos: QoSData, t: TFunction): string {
-  const describe = (mes: number | null, directionKey: 'incoming' | 'outgoing') => {
-    const normalized = normalizeMesTo100(mes);
-    if (normalized === null) return '';
-    const direction = t(`callLog.direction.${directionKey}`);
-    if (normalized >= 80) return t('callLog.audioDesc.perfect', { direction });
-    if (normalized >= 72) return t('callLog.audioDesc.veryGood', { direction });
-    if (normalized >= 60) return t('callLog.audioDesc.fair', { direction });
-    return t('callLog.audioDesc.poor', { direction });
-  };
-  const parts = [describe(qos.rxMes, 'incoming'), describe(qos.txMes, 'outgoing')].filter(Boolean);
-  return parts.join('; ') || t('callLog.audioDesc.noData');
-}
-
 const ITEMS_PER_PAGE = 25;
+
+/** The call has quality figures: per leg, or the CDR's one leg. */
+const hasQos = (call: CallLogRecord): boolean => !!call.qos_legs?.length || !!parseAsteriskQos(call.QoS);
 
 /** A call party: the number, and the contact name as one truncated secondary line. */
 function PartyCell({ number, name }: { number: string; name: string | null }) {
@@ -233,10 +144,11 @@ export interface AudioPlayerProps {
 /**
  * A recording's player: play/pause, download, voice activity, and a seek bar while it plays.
  *
- * The file is fetched on the first play or download, with the Authorization header, and
- * played from a blob URL (useRecordingBlob): the recordings route takes no token in the
- * query string, so the token never lands in a URL, an access log or browser history. A row
- * whose call is outside the viewer's scope (403) shows a lock instead of a player.
+ * On the first play or download the server checks the viewer's scope and hands back a
+ * short-lived signed link for that one file (useRecordingLink), which the browser streams
+ * with Range requests: playback starts at once and can seek anywhere, and the access token
+ * never lands in a URL. A row whose call is outside the viewer's scope (403) shows a lock
+ * instead of a player.
  */
 export function AudioPlayer({ recordingPath, recordingFile, onVadClick }: AudioPlayerProps) {
   const { t } = useTranslation();
@@ -248,7 +160,10 @@ export function AudioPlayer({ recordingPath, recordingFile, onVadClick }: AudioP
   const [failure, setFailure] = useState<'missing' | 'forbidden' | null>(null);
   // True while the recording downloads (first play or download).
   const [fetching, setFetching] = useState(false);
-  const { load } = useRecordingBlob();
+  const { load } = useRecordingLink();
+  // One fresh link per failure: a link that lapsed (or predates a server restart) is renewed
+  // at the same position; a second failure in a row means the file cannot be played.
+  const retriedRef = useRef(false);
 
   if (!recordingPath || failure === 'missing') {
     return (
@@ -267,13 +182,15 @@ export function AudioPlayer({ recordingPath, recordingFile, onVadClick }: AudioP
     );
   }
 
-  /** The blob URL for this recording, attached to the <audio> element on first use. */
-  const ensureSource = async (): Promise<string | null> => {
+  /** The stream link for this recording, attached to the <audio> element on first use. */
+  const ensureSource = async (fresh = false): Promise<string | null> => {
     setFetching(true);
     try {
-      const url = await load(recordingPath);
+      const url = await load(recordingPath, { fresh });
       const el = audioRef.current;
-      if (el && el.src !== url) el.src = url;
+      // The attribute, not el.src: el.src is absolute and the link is relative, so comparing
+      // them would reload (and restart) the audio on every press of play.
+      if (el && el.getAttribute('src') !== url) el.src = url;
       return url;
     } catch (e) {
       setFailure(e instanceof RecordingFetchError && e.status === 403 ? 'forbidden' : 'missing');
@@ -301,7 +218,7 @@ export function AudioPlayer({ recordingPath, recordingFile, onVadClick }: AudioP
   const handleDownload = async (e: React.MouseEvent) => {
     e.stopPropagation();
     const url = await ensureSource();
-    if (url) downloadObjectUrl(url, recordingFile || 'recording');
+    if (url) downloadRecordingUrl(url, recordingFile || 'recording');
   };
 
   const handleTimeUpdate = () => {
@@ -316,13 +233,28 @@ export function AudioPlayer({ recordingPath, recordingFile, onVadClick }: AudioP
       }
       setDuration(d);
       setLoaded(true);
+      retriedRef.current = false;
     }
   };
   const handleEnded = () => setPlaying(false);
   const handlePlay = () => setPlaying(true);
   const handlePause = () => setPlaying(false);
-  // An <audio> with no source yet fires no error; one that fails to decode the blob does.
-  const handleError = () => { if (audioRef.current?.getAttribute('src')) setFailure('missing'); };
+  // An <audio> with no source yet fires no error. One whose link failed gets one fresh link,
+  // picking up where it was; a second failure means the file cannot be played.
+  const handleError = async () => {
+    const el = audioRef.current;
+    if (!el?.getAttribute('src')) return;
+    if (retriedRef.current) {
+      setFailure('missing');
+      return;
+    }
+    retriedRef.current = true;
+    const pos = el.currentTime;
+    const resume = playing;
+    if (!(await ensureSource(true))) return;
+    try { el.currentTime = pos; } catch { /* metadata not loaded yet */ }
+    if (resume) el.play().catch(() => undefined);
+  };
 
   const seekTo = (seconds: number) => {
     if (!audioRef.current || !duration) return;
@@ -427,6 +359,7 @@ export function AudioPlayer({ recordingPath, recordingFile, onVadClick }: AudioP
           <span className="cl-audio-time u-mono">
             {fmtTimer(currentTime)} / {fmtTimer(duration)}
           </span>
+          <PlaybackSpeed audioRef={audioRef} label={rate => t('callLog.speed', { defaultValue: 'Playback speed: {{rate}}×', rate })} />
         </div>
       )}
     </div>
@@ -437,24 +370,15 @@ export function AudioPlayer({ recordingPath, recordingFile, onVadClick }: AudioP
 // QOS Modal Component
 // ---------------------------------------------------------------------------
 interface QoSModalProps {
-  qos: QoSData;
   call: CallLogRecord;
   onClose: () => void;
 }
 
-function QoSModal({ qos, call, onClose }: QoSModalProps) {
+function QoSModal({ call, onClose }: QoSModalProps) {
   const { t } = useTranslation();
-  const overall = getOverallScore(qos, t);
-  const txMesInfo = getMesLabel(qos.txMes, t);
-  const rxMesInfo = getMesLabel(qos.rxMes, t);
-
-  const directions = [
-    { key: 'tx', title: t('callLog.qos.audioFromSystem'), Icon: ArrowUpRight,
-      mes: qos.txMes, info: txMesInfo, jitter: qos.txJitter, loss: qos.txLoss, packets: qos.txPackets },
-    { key: 'rx', title: t('callLog.qos.audioToSystem'), Icon: ArrowDownLeft,
-      mes: qos.rxMes, info: rxMesInfo, jitter: qos.rxJitter, loss: qos.rxLoss, packets: qos.rxPackets },
-  ];
-
+  // Per-leg figures (agent and carrier apart) when the call has them, else the CDR's one leg.
+  const report = buildQosReport(call);
+  const talk = Number(call.talk);
   return (
     <Modal
       open
@@ -465,73 +389,17 @@ function QoSModal({ qos, call, onClose }: QoSModalProps) {
       className="cl-qos-modal"
       footer={<button type="button" className="btn" onClick={onClose}>{t('common.close')}</button>}
     >
-      <div className="cl-qos-body">
-        {/* Hero: overall score, participants, plain-language summary */}
-        <div className="cl-qos-hero" style={{ '--qos-accent': overall.color } as React.CSSProperties}>
-          <div className="cl-qos-hero-top">
-            <div className="cl-qos-hero-score">
-              <span className="cl-qos-hero-label">{t('callLog.qos.overallScore')}</span>
-              <span className={`cl-qos-hero-value u-fg-${overall.quality}`}>{overall.label}</span>
-            </div>
-            <div className="cl-qos-participants">
-              <span className="cl-qos-badge agent">{call.extension || t('fields.agent')}</span>
-              <ArrowLeftRight size={14} className="cl-qos-arrow" />
-              <span className="cl-qos-badge customer">
-                {qos.caller || call.phone_number || t('callLog.qos.customer')}
-              </span>
-            </div>
-          </div>
-          <p className="cl-qos-text">{getAudioSummary(qos, t)}</p>
-        </div>
-
-        {/* Per-direction audio quality cards */}
-        <div className="cl-qos-cards">
-          {directions.map(d => {
-            const norm = normalizeMesTo100(d.mes);
-            const lost = calculateLostPackets(d.loss, d.packets);
-            return (
-              <div className="cl-qos-card" key={d.key}>
-                <div className="cl-qos-card-head">
-                  <d.Icon size={14} />
-                  <span>{d.title}</span>
-                </div>
-                <div className="cl-qos-card-score">
-                  {d.mes !== null ? (<>
-                    {d.info.Icon && <d.info.Icon size={14} className={`u-fg-${d.info.quality}`} aria-hidden />}
-                    <span className={`cl-qos-card-num u-fg-${d.info.quality}`}>{norm?.toFixed(1) ?? '—'}</span>
-                    <span className={`cl-qos-card-qual u-fg-${d.info.quality}`}>{d.info.label}</span>
-                  </>) : <span className="cl-qos-card-num">—</span>}
-                </div>
-                <div className="cl-qos-card-metrics">
-                  <div className="cl-qos-mrow">
-                    <span className="cl-qos-mlabel">{t('callLog.qos.jitter')}</span>
-                    <span className={`cl-qos-mval u-fg-${getJitterQuality(d.jitter)}`}>
-                      {d.jitter !== null ? `${d.jitter.toFixed(2)} ms` : '—'}
-                    </span>
-                  </div>
-                  <div className="cl-qos-mrow">
-                    <span className="cl-qos-mlabel">{t('callLog.qos.dataLoss')}</span>
-                    <span className={`cl-qos-mval u-fg-${getLossQuality(d.loss)}`}>
-                      {lost !== null ? t('callLog.qos.packets', { count: lost }) : '—'}
-                    </span>
-                  </div>
-                  <div className="cl-qos-mrow">
-                    <span className="cl-qos-mlabel">{t('callLog.qos.totalPackets')}</span>
-                    <span className="cl-qos-mval">{d.packets ?? '—'}</span>
-                  </div>
-                </div>
-              </div>
-            );
-          })}
-        </div>
-
-        {/* Round-trip time */}
-        <div className="cl-qos-net">
-          <Gauge size={15} />
-          <span className="cl-qos-net-label">{t('callLog.qos.rtt')}</span>
-          <span className="cl-qos-net-value">{qos.rtt !== null ? `${qos.rtt.toFixed(2)} ms` : '—'}</span>
-        </div>
-      </div>
+      {report ? (
+        <CallQosReport
+          report={report}
+          extension={call.extension || null}
+          agentName={call.agent_name || null}
+          customerNumber={call.phone_number || null}
+          talkSeconds={Number.isFinite(talk) ? talk : null}
+        />
+      ) : (
+        <p className="u-fg-muted">{t('callLog.qr.notRecorded')}</p>
+      )}
     </Modal>
   );
 }
@@ -648,6 +516,14 @@ export function CallJourneyModal({ call, journey, error = null, onClose }: CallJ
               </>
             )}
           </div>
+          {(call.did || call.trunk || call.hangup_cause || (call.uniqueid && call.uniqueid !== callId)) && (
+            <dl className="cl-journey-facts">
+              {call.did && <><dt>{t('callLog.adv.didShort', 'DID')}</dt><dd dir="ltr">{call.did}</dd></>}
+              {call.trunk && <><dt>{t('callLog.adv.trunk', 'Trunk')}</dt><dd dir="ltr">{call.trunk}</dd></>}
+              {call.hangup_cause && <><dt>{t('callLog.adv.cause', 'Hangup cause')}</dt><dd>{hangupCauseLabel(t, call.hangup_cause)}</dd></>}
+              {call.uniqueid && call.uniqueid !== callId && <><dt>{t('callLog.adv.uniqueIdShort', 'Unique ID')}</dt><dd dir="ltr"><code>{call.uniqueid}</code></dd></>}
+            </dl>
+          )}
           <div className="cl-journey-badges">
             <CallDirectionBadge call={call} />
             {call.status && <CallStatusBadge status={call.status} />}
@@ -895,13 +771,17 @@ export function CallLogPanel({ dateRange, onDateRangeChange, tabs }: CallLogPane
   // Supervision (listen/whisper/barge) rows are their own ChanSpy CDR calls. Hidden
   // by default; a filter surfaces them on demand.
   const [showSupervision, setShowSupervision] = useState(false);
+  // Advanced search: field-by-field filters (CallAdvancedSearch), applied together.
+  const [adv, setAdv] = useState<AdvancedFilters>({});
+  const [advOpen, setAdvOpen] = useState(false);
+  const advCount = countAdvanced(adv);
 
   // Sort & pagination. The server pages with a cursor: `stack` holds the cursor of each
   // visited page so Previous can go back (stack[0] is the first page). A cursor encodes a
   // position in one result set, so the stack belongs to one set of filters: when they
   // change the table is on the first page at once, with no request for a stale page.
   const [sortAsc, setSortAsc] = useState(false);
-  const filterKey = JSON.stringify([searchQuery.trim(), statusFilter, directionFilter, appFilter, showSupervision, dateRange, sortAsc]);
+  const filterKey = JSON.stringify([searchQuery.trim(), statusFilter, directionFilter, appFilter, showSupervision, dateRange, sortAsc, adv]);
   const [pagesAt, setPagesAt] = useState<{ key: string; stack: (string | null)[] }>({ key: filterKey, stack: [null] });
   const stack = pagesAt.key === filterKey ? pagesAt.stack : [null];
   const pageIndex = stack.length - 1;
@@ -909,12 +789,10 @@ export function CallLogPanel({ dateRange, onDateRangeChange, tabs }: CallLogPane
   const setStack = (next: (string | null)[]) => setPagesAt({ key: filterKey, stack: next });
 
   // QOS modal
-  const [qosModal, setQosModal] = useState<{ qos: QoSData; call: CallLogRecord } | null>(null);
+  const [qosModal, setQosModal] = useState<{ call: CallLogRecord } | null>(null);
   // Call Journey modal
   const { journey: journeyModal, loadingLinkedid: journeyLoadingLinkedid, open: handleOpenJourney, close: closeJourney } = useCallJourney();
   // CSV export
-  const [exporting, setExporting] = useState(false);
-  const [exportError, setExportError] = useState<string | null>(null);
   // VAD modal
   const [vadModal, setVadModal] = useState<{ vad: VadData; recordingFile: string | null } | null>(null);
   const [vadLoadingUniqueid, setVadLoadingUniqueid] = useState<string | null>(null);
@@ -929,18 +807,19 @@ export function CallLogPanel({ dateRange, onDateRangeChange, tabs }: CallLogPane
    */
   const filterParams = useCallback(() => {
     const params = new URLSearchParams();
-    if (search) {
-      params.set('search', search);
-    } else {
+    if (search) params.set('search', search);
+    // A search or an exact Call ID / Unique ID spans all history; anything else the range.
+    if (!search && !advancedSpansHistory(adv)) {
       params.set('date_from', dateRange.from);
       params.set('date_to', dateRange.to);
     }
     if (statusFilter) params.set('status', statusFilter);
     if (directionFilter) params.set('route', directionFilter);
     if (appFilter) params.set('app', appFilter);
+    advancedParams(adv, params);
     params.set('include_supervision', showSupervision ? 'true' : 'false');
     return params;
-  }, [search, dateRange, statusFilter, directionFilter, appFilter, showSupervision]);
+  }, [search, dateRange, statusFilter, directionFilter, appFilter, showSupervision, adv]);
 
   // Only the newest request may paint: a slower, older search must not replace the
   // results of the term now in the box.
@@ -994,8 +873,9 @@ export function CallLogPanel({ dateRange, onDateRangeChange, tabs }: CallLogPane
     app: Boolean(appFilter),
     supervision: showSupervision,
   };
-  const anyFilterActive = Boolean(search) || Object.values(activeFilters).some(Boolean);
+  const anyFilterActive = Boolean(search) || advCount > 0 || Object.values(activeFilters).some(Boolean);
   const clearFilters = () => {
+    setAdv({});
     setSearchQuery('');
     setStatusFilter('');
     setDirectionFilter('');
@@ -1004,8 +884,7 @@ export function CallLogPanel({ dateRange, onDateRangeChange, tabs }: CallLogPane
   };
 
   const handleOpenQos = (call: CallLogRecord) => {
-    const qos = parseQoS(call.QoS);
-    if (qos) setQosModal({ qos, call });
+    if (hasQos(call)) setQosModal({ call });
   };
 
   /**
@@ -1013,21 +892,6 @@ export function CallLogPanel({ dateRange, onDateRangeChange, tabs }: CallLogPane
    * or search, the status/direction/app filters, and the caller's scope), every page of
    * it, capped by the server at 50,000 rows.
    */
-  const handleExport = async () => {
-    setExporting(true);
-    setExportError(null);
-    try {
-      await downloadWithAuth(
-        `/api/call-log/export?${filterParams().toString()}`,
-        `call_history_${dateRange.from}_${dateRange.to}.csv`,
-      );
-    } catch (e) {
-      setExportError(messageOf(e, t('callLog.exportFailed')));
-    } finally {
-      setExporting(false);
-    }
-  };
-
   const handleOpenVad = async (call: CallLogRecord) => {
     const uniqueid = call.uniqueid;
     if (!uniqueid || vadLoadingUniqueid) return;
@@ -1054,13 +918,16 @@ export function CallLogPanel({ dateRange, onDateRangeChange, tabs }: CallLogPane
       // holds the remote party (src inbound, dst outbound — what phone_number
       // resolves to server-side).
       key: 'src', header: t('callLog.table.src'), primary: true,
-      cell: call => <PartyCell number={call.src} name={call.src === call.phone_number ? call.customer_name : null} />,
+      cell: call => call.masked
+        ? <span className="u-fg-muted" title={t('callLog.maskedHint', 'This queue is shared: another team answered this call.')}>{t('callLog.masked', 'Answered by another team')}</span>
+        : <PartyCell number={call.src} name={call.src === call.phone_number ? call.customer_name : null} />,
     },
     {
       key: 'dst', header: t('callLog.table.dest'),
       cell: call => <PartyCell number={call.dst} name={call.dst === call.phone_number ? call.customer_name : null} />,
     },
-    { key: 'app', header: t('callLog.table.app'), cell: call => call.app || '—' },
+    // Dropped on a phone, where each call is a card: noise there (QoS opens from the status too).
+    { key: 'app', header: t('callLog.table.app'), hideOnMobile: true, cell: call => call.app || '—' },
     {
       key: 'direction', header: t('fields.direction'),
       cell: call => <CallDirectionBadge call={call} />,
@@ -1070,7 +937,7 @@ export function CallLogPanel({ dateRange, onDateRangeChange, tabs }: CallLogPane
       key: 'status', header: t('common.status'),
       cell: call => {
         const endedBy = endedByLabel(t, call.ended_by, call.ended_by_agent);
-        const badge = call.status === 'ANSWERED' && parseQoS(call.QoS) ? (
+        const badge = call.status === 'ANSWERED' && hasQos(call) ? (
           <button type="button" className="cl-status-qos" onClick={() => handleOpenQos(call)} title={t('callLog.viewQoS')}>
             <CallStatusBadge status={call.status} />
           </button>
@@ -1130,7 +997,8 @@ export function CallLogPanel({ dateRange, onDateRangeChange, tabs }: CallLogPane
       // Every call with a linkedid has a journey: even a single leg says who ended it.
       // The leg count shows only when there is more than one.
       key: 'journey', header: t('callLog.journey.title'),
-      cell: call => call.linkedid ? (
+      // A masked call (another team's) cannot be opened: the server would refuse it.
+      cell: call => call.linkedid && !call.masked ? (
         <button
           type="button"
           className="btn btn-ghost btn-sm"
@@ -1147,8 +1015,8 @@ export function CallLogPanel({ dateRange, onDateRangeChange, tabs }: CallLogPane
       ),
     },
     {
-      key: 'qos', header: t('callLog.table.qos'),
-      cell: call => parseQoS(call.QoS) ? (
+      key: 'qos', header: t('callLog.table.qos'), hideOnMobile: true,
+      cell: call => hasQos(call) ? (
         <button
           type="button"
           className="btn btn-ghost btn-sm btn-icon"
@@ -1233,6 +1101,17 @@ export function CallLogPanel({ dateRange, onDateRangeChange, tabs }: CallLogPane
             <>
               <button
                 type="button"
+                className={`btn btn-ghost${advCount ? ' is-selected' : ''}`}
+                onClick={() => setAdvOpen((o) => !o)}
+                aria-expanded={advOpen}
+                data-active={advCount > 0 || undefined}
+              >
+                <SlidersHorizontal size={14} />
+                {t('callLog.adv.title', 'Advanced search')}
+                {advCount > 0 && <span className="cl-adv-count">{advCount}</span>}
+              </button>
+              <button
+                type="button"
                 className="btn btn-ghost"
                 onClick={() => setSortAsc(!sortAsc)}
                 title={sortAsc ? t('callLog.sortOldest') : t('callLog.sortNewest')}
@@ -1240,17 +1119,13 @@ export function CallLogPanel({ dateRange, onDateRangeChange, tabs }: CallLogPane
                 <ArrowUpDown size={14} />
                 {sortAsc ? t('callLog.sortOldestBtn') : t('callLog.sortNewestBtn')}
               </button>
-              <button
-                type="button"
-                className="btn btn-ghost"
-                onClick={handleExport}
-                disabled={exporting || loading}
-                aria-busy={exporting}
-                title={t('callLog.exportCsvHint')}
-              >
-                {exporting ? <Loader2 size={14} className="spinner" /> : <FileDown size={14} />}
-                {t('callLog.exportCsv')}
-              </button>
+              <ExportButtons
+                formats={['csv']}
+                href={() => `/api/call-log/export?${filterParams().toString()}`}
+                filename={() => `call_history_${dateRange.from}_${dateRange.to}.csv`}
+                disabled={loading}
+                size="md"
+              />
             </>
           }
         />
@@ -1259,12 +1134,18 @@ export function CallLogPanel({ dateRange, onDateRangeChange, tabs }: CallLogPane
       {/* A search deliberately ignores the date range server-side, so say so. Otherwise
           the header control appears to have stopped working: the range changes and the
           results do not. */}
-      {search && <p className="cl-scope-note">{t('callLog.searchScopeNote')}</p>}
-      {exportError && (
-        <div className="u-p-3">
-          <Alert onDismiss={() => setExportError(null)}>{exportError}</Alert>
+      {advOpen && (
+        <CallAdvancedSearch value={adv} onApply={(f) => { setAdv(f); setAdvOpen(false); }} onClose={() => setAdvOpen(false)} />
+      )}
+      {!advOpen && advCount > 0 && (
+        <div className="cl-adv-summary">
+          <SlidersHorizontal size={14} aria-hidden />
+          <span>{t('callLog.adv.active', { count: advCount, defaultValue: '{{count}} advanced filters' })}</span>
+          <button type="button" className="btn btn-ghost btn-sm" onClick={() => setAdvOpen(true)}>{t('common.edit', 'Edit')}</button>
+          <button type="button" className="btn btn-ghost btn-sm" onClick={() => setAdv({})}>{t('common.clear', 'Clear')}</button>
         </div>
       )}
+      {(search || advancedSpansHistory(adv)) && <p className="cl-scope-note">{t('callLog.searchScopeNote')}</p>}
       {loading ? (
         <Loading label={t('callLog.loading')} />
       ) : error ? (
@@ -1317,7 +1198,6 @@ export function CallLogPanel({ dateRange, onDateRangeChange, tabs }: CallLogPane
       {/* ui/Modal portals to <body> itself. */}
       {qosModal && (
         <QoSModal
-          qos={qosModal.qos}
           call={qosModal.call}
           onClose={() => setQosModal(null)}
         />

@@ -22,11 +22,13 @@
  */
 
 import { getLogger, pyStr } from '../core/logger';
+import { inScopeAt, isUnbounded, periodsOf, type Period } from '../core/scope';
 import { dateIso, floorDiv, isoformat, mysqlDatetime, pyInt, pyMod, pyRound, sleep, truthy } from '../core/py';
 import { execute, placeholders, query, queryOne, withTransaction, type Params, type Row } from '../db/pool';
 import * as dbm from '../db/db-manager';
-import { ANSWERED, BUSY, callStatus, FAILURE, MISSED, NETWORK_ERROR, UNANSWERED } from './call-outcomes';
-import { callLog, classifyCdrDirection, mapCallOutcome } from './call-log';
+import { cdrChannelExt } from '../db/manager/pbx';
+import { ANSWERED, BUSY, CALL_OUTCOMES, callStatus, FAILURE, MISSED, NETWORK_ERROR, UNANSWERED } from './call-outcomes';
+import { callLog, mapCallOutcome } from './call-log';
 import { shiftResetMinutes } from './agent-state';
 
 const log = getLogger('analytics');
@@ -174,8 +176,11 @@ function inc<K>(m: Map<K, number>, k: K, by = 1): void {
 // Scope and date helpers
 // ---------------------------------------------------------------------------
 
-/** The answering agent's extension, from the last leg's destination channel. */
-export const AGENT_EXT_EXPR = "SUBSTRING_INDEX(SUBSTRING_INDEX(last_leg.dstchannel, '-', 1), '/', -1)";
+/**
+ * The answering agent's extension, from the last leg's destination channel: PJSIP/201-... and
+ * Local/201@from-queue-...;1 both give 201 (cutting at '-' alone gave '201@from').
+ */
+export const AGENT_EXT_EXPR = cdrChannelExt('last_leg.dstchannel');
 
 // ---------------------------------------------------------------------------
 // What counts as an inbound queue call
@@ -186,6 +191,16 @@ export const AGENT_EXT_EXPR = "SUBSTRING_INDEX(SUBSTRING_INDEX(last_leg.dstchann
 // 's', which then showed up in Queue Performance as a queue named "s". A real queue call's
 // dst is the queue's own extension, so the guard is a numeric destination.
 export const REAL_QUEUE_LEG_SQL = "AND {leg}.dst REGEXP '^[0-9]+$'";
+
+/**
+ * A leg that entered a queue: Queue() ran on it, or it hung up in FreePBX's queue context
+ * before Queue() started -- during the queue's greeting. That caller entered the queue, so
+ * every queue figure counts them as offered and abandoned; reading lastapp alone dropped them.
+ */
+export function queueLegSql(leg = ''): string {
+  const p = leg ? `${leg}.` : '';
+  return `(${p}lastapp = 'Queue' OR ${p}dcontext = 'ext-queues')`;
+}
 
 /** The `AND ...` fragment that keeps a queue query to real inbound queue calls. */
 export function realQueueCond(leg = 'first_leg'): string {
@@ -411,6 +426,18 @@ export async function getAgentNames(): Promise<Record<string, string>> {
   try {
     const out: Record<string, string> = {};
     for (const r of await query('SELECT extension, name FROM agents')) out[r.extension] = r.name;
+    // Adding an agent to a group stores the extension itself as a placeholder name until the
+    // next extension sync: the PBX's own name wins over a missing or placeholder one, so a
+    // report never reads "202" where FreePBX says "Omar Hassan".
+    let pbx: Record<string, string> = {};
+    try {
+      pbx = (await dbm.getExtensionNamesFromDb()) ?? {};
+    } catch (e) {
+      log.debug('analytics: PBX extension names unavailable: %s', e);
+    }
+    for (const [ext, name] of Object.entries(pbx)) {
+      if (name && name !== ext && (!out[ext] || out[ext] === ext)) out[ext] = name;
+    }
     return out;
   } catch (e) {
     log.warning('analytics: error loading agent names: %s', e);
@@ -476,7 +503,7 @@ export function queueCdrSql(extraSql = ''): string {
             ) x ON c.linkedid = x.linkedid AND c.sequence = x.max_seq
         ) last_leg ON first_leg.linkedid = last_leg.linkedid
     WHERE
-        first_leg.lastapp = 'Queue'
+        ${queueLegSql('first_leg')}
         ${realQueueCond()}
         AND first_leg.calldate >= ?
         AND first_leg.calldate < DATE_ADD(?, INTERVAL 1 DAY)
@@ -498,152 +525,6 @@ export async function runQueueCdr(dateFrom: string, dateTo: string, extraSql = '
     log.error('analytics: CDR query error: %s', e);
     throw e;
   }
-}
-
-// ---------------------------------------------------------------------------
-// All-call CDR query — includes queue, outbound, and internal calls
-// ---------------------------------------------------------------------------
-// The public reports read the Call History data source (call-log.ts) instead; these stay
-// for callers that want the raw two-leg join with direction classified the same way.
-
-export const CALLER_EXT_EXPR = "SUBSTRING_INDEX(SUBSTRING_INDEX(first_leg.channel, '-', 1), '/', -1)";
-
-/**
- * Build CDR SQL for ALL calls (queue + outbound + internal). Includes the extra fields
- * (lastapp, dcontext, channel, dstchannel) the direction classifier reads. Caller must
- * supply 6 base date params + extra params.
- */
-export function allCdrSql(extraSql = ''): string {
-  return `
-    SELECT
-        first_leg.calldate,
-        first_leg.src,
-        first_leg.dst                   AS dst,
-        first_leg.duration              AS total_dur,
-        ${LAST_LEG_BILLSEC_SQL}         AS billsec,
-        ${LAST_LEG_DISPOSITION_SQL}     AS disposition,
-        GREATEST(CASE
-            WHEN first_leg.lastapp = 'Queue' AND ${ANSWERED_SQL}
-            THEN first_leg.duration - last_leg.billsec
-            WHEN first_leg.lastapp = 'Queue'
-            THEN first_leg.duration
-            ELSE 0
-        END, 0)                         AS wait_secs,
-        ${AGENT_EXT_EXPR}              AS agent_ext,
-        ${CALLER_EXT_EXPR}             AS caller_ext,
-        first_leg.lastapp               AS lastapp,
-        first_leg.dcontext              AS dcontext,
-        first_leg.channel               AS channel,
-        last_leg.dstchannel             AS dstchannel,
-        first_leg.linkedid
-    FROM
-        (
-            SELECT c.*
-            FROM cdr c
-            JOIN (
-                SELECT linkedid, MIN(sequence) AS min_seq
-                FROM cdr
-                WHERE calldate >= ?
-                  AND calldate < DATE_ADD(?, INTERVAL 2 DAY)
-                GROUP BY linkedid
-            ) x ON c.linkedid = x.linkedid AND c.sequence = x.min_seq
-        ) first_leg
-    JOIN (
-            SELECT c.*
-            FROM cdr c
-            JOIN (
-                SELECT linkedid, ${OUTCOME_SEQ_SQL} AS max_seq
-                FROM cdr
-                WHERE calldate >= ?
-                  AND calldate < DATE_ADD(?, INTERVAL 2 DAY)
-                GROUP BY linkedid
-            ) x ON c.linkedid = x.linkedid AND c.sequence = x.max_seq
-        ) last_leg ON first_leg.linkedid = last_leg.linkedid
-    WHERE
-        first_leg.calldate >= ?
-        AND first_leg.calldate < DATE_ADD(?, INTERVAL 1 DAY)
-        ${extraSql}
-    `;
-}
-
-/** Execute the all-call CDR query and return rows. */
-export async function runAllCdr(dateFrom: string, dateTo: string, extraSql = '', extraParams: Params = []): Promise<Row[]> {
-  const params: Params = [dateFrom, dateTo, dateFrom, dateTo, dateFrom, dateTo, ...extraParams];
-  try {
-    return await query(allCdrSql(extraSql), params, 'cdr');
-  } catch (e) {
-    log.error('analytics: all-CDR query error: %s', e);
-    throw e;
-  }
-}
-
-/** Classify a CDR row direction (IN/OUT/INTERNAL) with the Call History classifier. */
-export function classifyRowDirection(row: Row): string {
-  return classifyCdrDirection({
-    src: sget(row, 'src'),
-    dst: sget(row, 'dst'),
-    dcontext: sget(row, 'dcontext'),
-    channel: sget(row, 'channel'),
-    dstchannel: sget(row, 'dstchannel'),
-    lastapp: sget(row, 'lastapp'),
-  });
-}
-
-/** Add 'direction' to each row and normalise queue_ext for queue calls. */
-export function enrichWithDirection(rows: Row[]): Row[] {
-  for (const r of rows) {
-    r.direction = classifyRowDirection(r);
-    // For queue calls, dst is the queue extension; for outbound, it's the external number
-    r.queue_ext = r.direction === 'IN' && dget(r, 'lastapp', null) === 'Queue' ? sget(r, 'dst') : '';
-  }
-  return rows;
-}
-
-/**
- * Filter direction-enriched rows by allowed queues/agents.
- * null = no filter (admin sees everything), empty list = nothing allowed.
- */
-export function applyScopeFilter(rows: Row[], allowedQueues: Scope = null, allowedAgents: Scope = null): Row[] {
-  if ((allowedQueues === null || allowedQueues === undefined) && (allowedAgents === null || allowedAgents === undefined)) {
-    return rows;
-  }
-  if (!allowedQueues?.length && !allowedAgents?.length) return [];
-  const allowedQ = new Set((allowedQueues ?? []).map(String));
-  const allowedA = new Set((allowedAgents ?? []).map(String));
-
-  const filtered: Row[] = [];
-  for (const r of rows) {
-    const direction = dget<unknown>(r, 'direction', '');
-    const disp = sget(r, 'disposition').toUpperCase();
-
-    // Queue scope: only applies to inbound queue calls
-    if (allowedQueues != null && direction === 'IN' && dget(r, 'lastapp', null) === 'Queue') {
-      if (!allowedQ.has(sget(r, 'dst'))) continue;
-    }
-
-    // Agent scope: applies to all calls
-    if (allowedAgents != null) {
-      if (direction === 'IN') {
-        // Inbound calls that nobody answered had no agent, so the agent filter must not
-        // drop them; an answered call with no agent leg cannot be verified and is dropped.
-        const agentExt = sget(r, 'agent_ext');
-        if (!agentExt && disp !== 'ANSWERED') {
-          /* include */
-        } else if (agentExt && !allowedA.has(agentExt)) {
-          continue;
-        } else if (!agentExt && disp === 'ANSWERED') {
-          continue;
-        }
-      } else if (direction === 'OUT') {
-        if (!allowedA.has(sget(r, 'caller_ext'))) continue;
-      } else {
-        // INTERNAL calls: either side
-        if (!allowedA.has(sget(r, 'caller_ext')) && !allowedA.has(sget(r, 'agent_ext'))) continue;
-      }
-    }
-    filtered.push(r);
-  }
-  return filtered;
 }
 
 // ---------------------------------------------------------------------------
@@ -701,8 +582,7 @@ function queueWait(r: Row): number {
  */
 export function queueScopeFilter(rows: Row[], allowedQueues: Scope): Row[] {
   if (allowedQueues === null || allowedQueues === undefined) return rows;
-  const allowedQ = new Set(allowedQueues.map(String));
-  return rows.filter((r) => !(isQueueCall(r) && !allowedQ.has(sget(r, 'dst'))));
+  return rows.filter((r) => !(isQueueCall(r) && !inScopeAt(allowedQueues, sget(r, 'dst'), r.calldate)));
 }
 
 export interface QueueKpis {
@@ -958,7 +838,7 @@ export async function computeFcr(
          FROM cdr
         WHERE calldate >= ?
           AND calldate < ?
-          AND lastapp = 'Queue'
+          AND ${queueLegSql()}
           ${realQueueCond('cdr')}
           ${queueCond}
         ORDER BY calldate`,
@@ -1063,17 +943,32 @@ export async function periodCallLogRows(
   dateTo: string,
   allowedQueues: Scope,
   allowedAgents: Scope,
-  outcomes = false,
+  // Read the CEL hangup facts, as Call History does, so a call has one status on every page.
+  outcomes = true,
 ): Promise<Row[]> {
   const rows = await callLog({
     dateFrom,
     dateTo,
-    allowedExtensions: allowedAgents != null ? [...allowedAgents] : null,
+    // The lists themselves, not copies: they carry their periods (core/scope withPeriods).
+    allowedExtensions: allowedAgents != null ? allowedAgents : null,
+    // A supervisor's queues: their abandoned calls reached no agent, yet are theirs to see.
+    allowedQueues: allowedAgents != null && allowedQueues != null ? allowedQueues : null,
     enrich: false,
     outcomes,
   });
   if (!rows.length) await query('SELECT 1 FROM cdr LIMIT 1', [], 'cdr');
-  return queueScopeFilter(rows, allowedQueues);
+  // Internal calls (extension to extension) leave every report in one place when the admin
+  // turned "Count internal calls" off.
+  const kept = (await countInternalCalls()) ? rows : rows.filter((r) => r.call_type === 'IN' || r.call_type === 'OUT');
+  return queueScopeFilter(kept, allowedQueues);
+}
+
+/** Settings -> Analytics "Count internal calls": extension-to-extension calls in the reports and
+ *  the Dashboard only when an admin turned it on ('1'). Off by default: unset is off. */
+export const COUNT_INTERNAL_SETTING = 'COUNT_INTERNAL_CALLS';
+
+export async function countInternalCalls(): Promise<boolean> {
+  return String((await dbm.getSetting(COUNT_INTERNAL_SETTING, '0')) ?? '0').trim() === '1';
 }
 
 /**
@@ -1111,7 +1006,8 @@ export function computeVolumeKpis(rows: Row[]): Row {
   const countStatus = (st: string) => outRows.filter((r) => r.status === st).length;
   const outbound = volumeBlock(outRows);
   Object.assign(outbound, {
-    failed_calls: countStatus(FAILURE),
+    // With CEL a network failure reads NETWORK_ERROR, not FAILURE: both are "Failed".
+    failed_calls: countStatus(FAILURE) + countStatus(NETWORK_ERROR),
     no_answer_calls: countStatus(UNANSWERED),
     busy_calls: countStatus(BUSY),
   });
@@ -1370,6 +1266,31 @@ export async function computeAgentPerformance(
   const inScope = allowedAgents === null ? null : new Set(allowedAgents.map(String));
 
   const allRows = await periodCallLogRows(df, dt, null, allowedAgents);
+  // A ring shorter than this is the caller giving up at once: still a missed call, never held
+  // against the agent's rates (the same Short-abandon setting the queue figures use).
+  const shortRingSecs = intOr0(dget(await getFcrSettings(), 'short_abandon_secs', 5));
+
+  // Each agent's answered calls as [start, end] ms, to tell a miss that rang while the agent
+  // was already talking (call waiting on a direct call) from one they could have taken.
+  const talking = new Map<string, Array<[number, number, string]>>();
+  for (const r of allRows) {
+    const ext = sgetOr(r, 'extension');
+    if (!ext || !rowAnswered(r) || !(r.calldate instanceof Date)) continue;
+    // Talking from the answer (the ring before it is not talking) to the hang-up.
+    const dur = intOr0(dget(r, 'duration', null));
+    const talk = intOr0(dget(r, 'talk', null));
+    const endMs = r.calldate.getTime() + dur * 1000;
+    const startMs = endMs - Math.min(talk, dur) * 1000;
+    const list = talking.get(ext) ?? [];
+    list.push([startMs, endMs, sgetOr(r, 'linkedid')]);
+    talking.set(ext, list);
+  }
+  const busyAt = (ext: string, r: Row): boolean => {
+    if (!(r.calldate instanceof Date)) return false;
+    const t = r.calldate.getTime();
+    const lid = sgetOr(r, 'linkedid');
+    return (talking.get(ext) ?? []).some(([a, b, l]) => l !== lid && a <= t && t < b);
+  };
 
   const byAgentTotal = new Map<string, number>(); // customer calls handled (inbound + outbound)
   const byAgentAnswered = new Map<string, number>();
@@ -1381,13 +1302,15 @@ export async function computeAgentPerformance(
   const byAgentInternal = new Map<string, number>(); // extension to extension: counted, not ranked
   const dailyTrend = new Map<string, Map<string, number>>(); // agent -> day -> answered
   const byAgentMissed = new Map<string, number>(); // calls that rang the agent, unanswered
+  const byAgentMissedBusy = new Map<string, number>(); // ...while the agent was on another call
+  const byAgentMissedShort = new Map<string, number>(); // ...for under the Short-abandon setting
   const byAgentPeople = new Map<string, PersonCall[]>(); // for answer_rate
   const seen: string[] = []; // first-seen order of every listed agent
 
   for (const r of allRows) {
     const ext = sgetOr(r, 'extension');
     if (!ext || !isDigits(ext)) continue;
-    if (inScope && !inScope.has(ext)) continue;
+    if (inScope && !inScopeAt(allowedAgents, ext, r.calldate)) continue;
     if (!byAgentTotal.has(ext) && !byAgentInternal.has(ext)) seen.push(ext);
 
     const callType = dget<unknown>(r, 'call_type', '');
@@ -1403,8 +1326,20 @@ export async function computeAgentPerformance(
     inc(byAgentTotal, ext);
     if (callType === 'IN') inc(byAgentInbound, ext);
     else inc(byAgentOutbound, ext);
-    if (!answered && callType === 'IN') inc(byAgentMissed, ext);
-    pushTo(byAgentPeople, ext, { answered, counterparty: counterpartyKey(r) });
+    // A miss that rang while the agent was already talking, or only for a moment, stays a
+    // missed call but is left out of the answer rate: nobody could have taken it.
+    let rated = true;
+    if (!answered && callType === 'IN') {
+      inc(byAgentMissed, ext);
+      if (busyAt(ext, r)) {
+        inc(byAgentMissedBusy, ext);
+        rated = false;
+      } else if (duration < shortRingSecs) {
+        inc(byAgentMissedShort, ext);
+        rated = false;
+      }
+    }
+    if (rated) pushTo(byAgentPeople, ext, { answered, counterparty: counterpartyKey(r) });
 
     if (answered) {
       inc(byAgentAnswered, ext);
@@ -1426,9 +1361,22 @@ export async function computeAgentPerformance(
     }
   }
 
-  // 7-day daily trend: the last 7 days of the selected period
+  // 7-day daily trend: the 7 days ending on the period's last day. A period shorter than that
+  // ("Today") drew six zeros: the days before it are read too, answered calls only.
   const trendDays: string[] = [];
   for (let i = 6; i >= 0; i--) trendDays.push(addDaysYmd(dt, -i));
+  if (trendDays[0] < df) {
+    const before = await periodCallLogRows(trendDays[0], addDaysYmd(df, -1), null, allowedAgents);
+    for (const r of before) {
+      const ext = sgetOr(r, 'extension');
+      if (!ext || (inScope && !inScopeAt(allowedAgents, ext, r.calldate)) || !rowAnswered(r) || !truthy(r.calldate)) continue;
+      const callType = dget<unknown>(r, 'call_type', '');
+      if (callType !== 'IN' && callType !== 'OUT') continue;
+      let days = dailyTrend.get(ext);
+      if (!days) dailyTrend.set(ext, (days = new Map()));
+      inc(days, dateIso(r.calldate as Date));
+    }
+  }
 
   const g = (m: Map<string, number>, k: string) => m.get(k) ?? 0;
   const result: Row[] = [];
@@ -1459,14 +1407,130 @@ export async function computeAgentPerformance(
       answer_rate: peopleRates(byAgentPeople.get(aExt) ?? []).answer_rate,
       talk_secs: totalBillsec,
       missed_calls: g(byAgentMissed, aExt),
+      // Misses kept out of answer_rate: rang while on another call / for under the
+      // Short-abandon setting. inbound_rated is the inbound calls the rate is counted over.
+      missed_while_busy: g(byAgentMissedBusy, aExt),
+      missed_short: g(byAgentMissedShort, aExt),
+      inbound_rated: g(byAgentInbound, aExt) - g(byAgentMissedBusy, aExt) - g(byAgentMissedShort, aExt),
     });
   }
 
   result.sort((a, b) => b.answered_calls - a.answered_calls);
+  // Agents with the same answered count share a rank (1, 2, 2, 4).
   result.forEach((row, i) => {
-    row.rank = i + 1;
+    row.rank = i > 0 && row.answered_calls === result[i - 1].answered_calls ? result[i - 1].rank : i + 1;
   });
   return result;
+}
+
+/** One extension's figures over a period (the Extensions report, and today's figures on the
+ *  live Extensions page). */
+export interface ExtensionStats {
+  extension: string;
+  name: string;
+  total_calls: number;
+  inbound_calls: number;
+  inbound_answered: number;
+  missed_calls: number;
+  outbound_calls: number;
+  outbound_answered: number;
+  internal_calls: number;
+  talk_secs: number;
+  aht_secs: number | null;
+}
+
+/**
+ * Every PBX extension in scope, with its calls over the period: inbound (answered / missed),
+ * outbound (answered), internal (made and received, so a call between two extensions counts
+ * for both) and talk time. Extensions with no calls are listed too, with zeros: a quiet
+ * extension is an answer, not a gap. AHT is over answered customer calls.
+ */
+export async function computeExtensionReport(
+  dateFrom: string | null | undefined,
+  dateTo: string | null | undefined,
+  allowedExtensions: Scope = null,
+): Promise<ExtensionStats[]> {
+  const [df, dt] = defaultDates(dateFrom, dateTo);
+  const names = await getAgentNames();
+  const pbx = ((await dbm.getExtensionsFromDb()) ?? []).map(String);
+  const inScope = allowedExtensions == null ? null : new Set(allowedExtensions.map(String));
+  const stats = new Map<string, ExtensionStats & { customerAnswered: number; customerTalk: number }>();
+  const get = (ext: string) => {
+    let st = stats.get(ext);
+    if (!st) {
+      stats.set(ext, (st = {
+        extension: ext, name: dget(names, ext, ext), total_calls: 0, inbound_calls: 0, inbound_answered: 0, missed_calls: 0,
+        outbound_calls: 0, outbound_answered: 0, internal_calls: 0, talk_secs: 0, aht_secs: null, customerAnswered: 0, customerTalk: 0,
+      }));
+    }
+    return st;
+  };
+  for (const e of pbx) if (!inScope || inScope.has(e)) get(e);
+  const rows = await periodCallLogRows(df, dt, null, allowedExtensions);
+  const want = (ext: string, at: unknown) => !!ext && isDigits(ext) && (!inScope || inScopeAt(allowedExtensions, ext, at));
+  for (const r of rows) {
+    const ext = sgetOr(r, 'extension');
+    const type = dget<unknown>(r, 'call_type', '');
+    const answered = rowAnswered(r);
+    const talk = answered ? intOr0(dget(r, 'talk', null)) : 0;
+    if (type === 'IN' || type === 'OUT') {
+      if (!want(ext, r.calldate)) continue;
+      const st = get(ext);
+      st.total_calls += 1;
+      if (type === 'IN') {
+        st.inbound_calls += 1;
+        if (answered) st.inbound_answered += 1;
+        else st.missed_calls += 1;
+      } else {
+        st.outbound_calls += 1;
+        if (answered) st.outbound_answered += 1;
+      }
+      st.talk_secs += talk;
+      if (answered) { st.customerAnswered += 1; st.customerTalk += talk; }
+    } else {
+      // Internal: the extension that answered and the one that called both took part.
+      const parties = new Set([ext, sgetOr(r, 'src')].filter(want));
+      for (const p of parties) {
+        const st = get(p);
+        st.total_calls += 1;
+        st.internal_calls += 1;
+        st.talk_secs += talk;
+      }
+    }
+  }
+  return [...stats.values()]
+    .map(({ customerAnswered, customerTalk, ...st }) => ({ ...st, aht_secs: customerAnswered ? pyRound(customerTalk / customerAnswered) : null }))
+    .sort((a, b) => b.total_calls - a.total_calls || a.extension.localeCompare(b.extension, undefined, { numeric: true }));
+}
+
+/**
+ * One extension's figures as its own user sees them (an agent's Today line on Extensions):
+ * from computeAgentCalls' own view, so the card and the list it opens agree. A call that rang
+ * them and nobody answered is their missed call even when the queue rang a colleague last; a
+ * call a colleague answered is not theirs; one they answered before a transfer is.
+ */
+export async function computeOwnExtensionStats(
+  ext: string,
+  dateFrom: string | null | undefined,
+  dateTo: string | null | undefined,
+): Promise<ExtensionStats> {
+  const out = await computeAgentCalls(ext, dateFrom, dateTo, { own: true, pageSize: 1 });
+  const by = Object.fromEntries((out.directions as AgentDirectionSummary[]).map((d) => [d.direction, d])) as Record<AgentCallDirection, AgentDirectionSummary>;
+  const customerAnswered = by.IN.answered + by.OUT.answered;
+  const customerTalk = by.IN.talk_secs + by.OUT.talk_secs;
+  return {
+    extension: ext,
+    name: pyStr(out.agent_name ?? ext),
+    total_calls: by.IN.calls + by.OUT.calls + by.INTERNAL.calls,
+    inbound_calls: by.IN.calls,
+    inbound_answered: by.IN.answered,
+    missed_calls: by.IN.missed + by.OUT.missed,
+    outbound_calls: by.OUT.calls,
+    outbound_answered: by.OUT.answered,
+    internal_calls: by.INTERNAL.calls,
+    talk_secs: customerTalk + by.INTERNAL.talk_secs,
+    aht_secs: customerAnswered ? pyRound(customerTalk / customerAnswered) : null,
+  };
 }
 
 /** The directions an agent's calls split into (computeAgentCalls). */
@@ -1521,7 +1585,12 @@ export function clearAgentCallsCache(): void {
  * agent: a queue call that rang them while a colleague answered, or nobody did. Those read
  * as MISSED here (`agent_status`), because from this agent's side that is what they were;
  * the row's own `status` still says how the call itself ended. `is_handled` is whether the
- * call is the agent's: the extension the row credits, or for an internal call either end.
+ * call is the agent's: the extension the row credits, for an internal call either end, or
+ * a call they answered before passing it on (a transfer).
+ *
+ * `own` (My Performance, the agent looking at themselves): a call a colleague answered after
+ * it rang them is the colleague's, as in their Call History -- neither listed nor counted.
+ * Their supervisor still sees it here, as a Missed taken by that colleague.
  *
  * The caller must already have checked that `agent` is inside the requester's scope. A page
  * past the end is clamped to the last page.
@@ -1530,7 +1599,7 @@ export async function computeAgentCalls(
   agent: string,
   dateFrom: string | null | undefined,
   dateTo: string | null | undefined,
-  opts: { direction?: string | null; status?: string | null; page?: number; pageSize?: number } = {},
+  opts: { direction?: string | null; status?: string | null; page?: number; pageSize?: number; own?: boolean } = {},
 ): Promise<Row> {
   const [df, dt] = defaultDates(dateFrom, dateTo);
   const pageSize = Math.max(1, opts.pageSize ?? 50);
@@ -1538,6 +1607,13 @@ export async function computeAgentCalls(
   const wantStatus = opts.status ? drilldownStatusFilter(opts.status) : null;
   const agentNames = await getAgentNames();
   const rows = await agentCallRows(agent, df, dt);
+  const credited = (r: Row): boolean => {
+    const ct = pyStr(dget(r, 'call_type', ''));
+    return sgetOr(r, 'extension') === agent || (ct !== 'IN' && ct !== 'OUT' && sget(r, 'src') === agent);
+  };
+  // Calls credited to someone else that this agent still answered a leg of (then transferred).
+  const others = rows.filter((r) => !credited(r)).map((r) => sgetOr(r, 'linkedid')).filter(Boolean);
+  const tookPart = others.length ? await dbm.linkedidsWithExtensions(others, [agent], { answered: true }) : new Set<string>();
 
   const byDirection = new Map<string, AgentDirectionSummary>(AGENT_CALL_DIRECTIONS.map((d) => [d, {
     direction: d, calls: 0, answered: 0, missed: 0, not_connected: 0, talk_secs: 0,
@@ -1547,8 +1623,10 @@ export async function computeAgentCalls(
   for (const r of rows) {
     const ct = pyStr(dget(r, 'call_type', ''));
     const direction: AgentCallDirection = ct === 'IN' || ct === 'OUT' ? ct : 'INTERNAL';
-    const isHandled = sgetOr(r, 'extension') === agent || (direction === 'INTERNAL' && sget(r, 'src') === agent);
+    const isHandled = credited(r) || tookPart.has(sgetOr(r, 'linkedid'));
     const status = pyStr(dget(r, 'status', '') ?? '');
+    // Rang this agent, a colleague answered: not theirs to see in their own view.
+    if (opts.own && !isHandled && status === ANSWERED) continue;
     const agentStatus = isHandled ? status : MISSED;
 
     const sum = byDirection.get(direction) as AgentDirectionSummary;
@@ -1556,7 +1634,10 @@ export async function computeAgentCalls(
     if (agentStatus === ANSWERED) {
       sum.answered += 1;
       sum.talk_secs += intOr0(dget(r, 'talk', null));
-    } else if (agentStatus === MISSED) {
+    } else if (agentStatus === MISSED || direction === 'IN') {
+      // Every inbound call this agent did not talk on is a miss, whatever it ended as (rang
+      // out, busy, the caller gave up): the same count as Agent Performance's Missed. The row
+      // keeps its exact status. not_connected is for calls the agent placed.
       sum.missed += 1;
     } else {
       sum.not_connected += 1;
@@ -1648,7 +1729,7 @@ export async function computeHourlyHeatmap(
                     GROUP BY linkedid
                 ) x ON c.linkedid=x.linkedid AND c.sequence=x.max_seq
             ) last_leg ON first_leg.linkedid=last_leg.linkedid
-        WHERE first_leg.lastapp='Queue'
+        WHERE ${queueLegSql('first_leg')}
           ${realQueueCond()}
           AND first_leg.calldate >= ?
           AND first_leg.calldate < DATE_ADD(?, INTERVAL 1 DAY)
@@ -1718,6 +1799,8 @@ export interface DrilldownOptions {
   agentExt?: string | null;
   direction?: string | null;
   dispositionFilter?: string | null;
+  /** 'queue' = calls that entered a queue, 'direct' = inbound calls that did not. */
+  appFilter?: string | null;
   page?: number;
   pageSize?: number;
   allowedQueues?: Scope;
@@ -1725,6 +1808,46 @@ export interface DrilldownOptions {
   slaThresholds?: SlaThresholds | null;
   /** Also count each filter's values under the other filters (see DrilldownFacets). */
   facets?: boolean;
+  /** The outside number (caller or destination), exact. */
+  numberFilter?: string | null;
+  /** The DID an inbound call came in on, exact. */
+  didFilter?: string | null;
+  /** The hour of day (0-23) the call started. */
+  hourFilter?: number | null;
+  /** The day of week the call started: 0 = Monday .. 6 = Sunday. */
+  dowFilter?: number | null;
+  /** A time-of-day window, 'HH:MM' to 'HH:MM' (end exclusive; may wrap midnight). */
+  todFrom?: string | null;
+  todTo?: string | null;
+}
+
+/** The report figures' own slices (a caller, a DID, an hour, a weekday, a time window). */
+export function drilldownExtraFilter(opts: DrilldownOptions): ((r: Row) => boolean) | null {
+  const num = opts.numberFilter?.trim() || null;
+  const did = opts.didFilter?.trim() || null;
+  const hour = Number.isInteger(opts.hourFilter) ? (opts.hourFilter as number) : null;
+  const dow = Number.isInteger(opts.dowFilter) ? (opts.dowFilter as number) : null;
+  const tod = (v: string | null | undefined) => {
+    const m = /^(\d{1,2}):(\d{2})$/.exec(String(v ?? ''));
+    return m ? Number(m[1]) * 60 + Number(m[2]) : null;
+  };
+  const a = tod(opts.todFrom);
+  const b = tod(opts.todTo);
+  const window = a !== null && b !== null && a !== b;
+  if (!num && !did && hour === null && dow === null && !window) return null;
+  return (r: Row) => {
+    if (num && sgetOr(r, 'phone_number') !== num) return false;
+    if (did && sgetOr(r, 'did') !== did) return false;
+    const d = r.calldate instanceof Date ? r.calldate : null;
+    if ((hour !== null || dow !== null || window) && !d) return false;
+    if (d && hour !== null && d.getHours() !== hour) return false;
+    if (d && dow !== null && (d.getDay() + 6) % 7 !== dow) return false;
+    if (d && window) {
+      const m = d.getHours() * 60 + d.getMinutes();
+      if (!(a! < b! ? m >= a! && m < b! : m >= a! || m < b!)) return false;
+    }
+    return true;
+  };
 }
 
 /**
@@ -1755,10 +1878,17 @@ export async function computeDrilldown(
   // outcomes=true: the drilldown shows and filters by call status, so it reads the CEL
   // hangup facts Call History does -- a call is MISSED in both, never MISSED in one and
   // UNANSWERED in the other.
-  const allRows = await periodCallLogRows(df, dt, opts.allowedQueues ?? null, opts.allowedAgents ?? null, true);
+  const scanned = await periodCallLogRows(df, dt, opts.allowedQueues ?? null, opts.allowedAgents ?? null, true);
+  const extra = drilldownExtraFilter(opts);
+  const allRows = extra ? scanned.filter(extra) : scanned;
 
   const wantDir = direction && ['IN', 'OUT', 'INTERNAL'].includes(direction.toUpperCase()) ? direction.toUpperCase() : null;
-  const wantStatus = dispositionFilter ? drilldownStatusFilter(dispositionFilter) : null;
+  // One status, or several comma-separated ("Answered" opened from a card is a conversation:
+  // ANSWERED + DROPPED; "Unanswered" is every other status).
+  const wantStatuses = dispositionFilter
+    ? new Set(dispositionFilter.split(',').map((v) => v.trim()).filter(Boolean).map(drilldownStatusFilter))
+    : null;
+  const wantApp = opts.appFilter === 'queue' || opts.appFilter === 'direct' ? opts.appFilter : null;
 
   // With `facets`, the same pass also counts each filter's values under every OTHER filter
   // -- a facet ignores its own selection, so the choices beside the picked one stay
@@ -1775,8 +1905,10 @@ export async function computeDrilldown(
     const rowAgent = sgetOr(r, 'extension');
     const queueOk = !(queueExt && rowQueue !== queueExt);
     const agentOk = !(agentExt && rowAgent !== agentExt);
-    const directionOk = !(wantDir && callType !== wantDir);
-    const statusOk = !(wantStatus && rowStatus !== wantStatus);
+    const directionOk = !(wantDir && callType !== wantDir)
+      && !(wantApp === 'queue' && !isQueueCall(r))
+      && !(wantApp === 'direct' && (callType !== 'IN' || isQueueCall(r)));
+    const statusOk = !(wantStatuses && wantStatuses.size && !wantStatuses.has(String(rowStatus)));
 
     if (opts.facets) {
       if (queueOk && agentOk && statusOk) bump(facets.direction, callType);
@@ -1862,9 +1994,14 @@ export async function computeVolumeSeries(
   dateTo: string | null | undefined,
   allowedQueues: Scope = null,
   allowedAgents: Scope = null,
-): Promise<{ trend: Row[]; hourly: HourVolume[] }> {
+): Promise<{ trend: Row[]; hourly: HourVolume[]; by_did: DidVolume[]; week_hour: WeekHourMatrices }> {
   const [df, dt] = defaultDates(dateFrom, dateTo);
   const allRows = await periodCallLogRows(df, dt, allowedQueues, allowedAgents);
+  // Inbound calls per number dialled (the CDR's DID), most calls first.
+  const byDid = new Map<string, { calls: number; answered: number }>();
+  // Every call by weekday (0 = Monday) and hour, per direction: the week heatmap.
+  const grid = () => Array.from({ length: 7 }, () => new Array<number>(24).fill(0));
+  const week: WeekHourMatrices = { inbound: grid(), inbound_answered: grid(), outbound: grid(), internal: grid() };
 
   interface DayStats {
     in_total: number; in_answered: number; in_abandoned: number;
@@ -1888,6 +2025,13 @@ export async function computeVolumeSeries(
     const answered = rowAnswered(r);
     const hour = Number(calldate.slice(11, 13));
     const h = calldate.length >= 13 && Number.isInteger(hour) && hour >= 0 && hour < 24 ? hourly[hour] : null;
+    if (r.calldate instanceof Date) {
+      const wd = (r.calldate.getDay() + 6) % 7;
+      const hr = r.calldate.getHours();
+      const m = callType === 'IN' ? week.inbound : callType === 'OUT' ? week.outbound : week.internal;
+      m[wd][hr] += 1;
+      if (callType === 'IN' && answered) week.inbound_answered[wd][hr] += 1;
+    }
     if (callType === 'IN') {
       s.in_total += 1;
       if (h) h.inbound += 1;
@@ -1898,6 +2042,14 @@ export async function computeVolumeSeries(
       }
       if (answered) s.in_answered += 1;
       else s.in_abandoned += 1;
+      // sgetOr, not sget: a call with no DID has did null, which sget spells "None".
+      const did = sgetOr(r, 'did');
+      if (did) {
+        const d = byDid.get(did) ?? { calls: 0, answered: 0 };
+        d.calls += 1;
+        if (answered) d.answered += 1;
+        byDid.set(did, d);
+      }
     } else if (callType === 'OUT') {
       s.out_total += 1;
       if (h) h.outbound += 1;
@@ -1925,7 +2077,84 @@ export async function computeVolumeSeries(
       customers_answered: s?.people_answered.size ?? 0,
     });
   }
-  return { trend, hourly };
+  const didNames = byDid.size ? await dbm.getDidNames() : {};
+  const by_did: DidVolume[] = [...byDid.entries()]
+    .map(([did, d]) => ({ did, name: didNames[did] ?? null, calls: d.calls, answered: d.answered }))
+    .sort((a, b) => b.calls - a.calls || a.did.localeCompare(b.did));
+  return { trend, hourly, by_did, week_hour: week };
+}
+
+/** Calls by weekday (0 = Monday ... 6 = Sunday) x hour, per direction. */
+export interface WeekHourMatrices {
+  inbound: number[][];
+  inbound_answered: number[][];
+  outbound: number[][];
+  internal: number[][];
+}
+
+/** Who ended the answered calls of one direction. */
+export interface EndedByCounts { agent: number; customer: number; system: number; unknown: number }
+
+/** One call result (status) over the period, by direction. */
+export interface CallStatusCount { status: string; total: number; inbound: number; outbound: number; internal: number }
+
+/** GET /api/analytics/call-mix. */
+export interface CallMixResponse {
+  period: { from: string; to: string };
+  total: number;
+  statuses: CallStatusCount[];
+  ended_by: { inbound: EndedByCounts; outbound: EndedByCounts };
+}
+
+/**
+ * The period's calls by result, and who ended the answered ones.
+ *
+ * Every status is Call History's own (from the call's hang-up records), so a bar here and the
+ * drilldown filtered to that status are one count. "Who ended it" is over answered customer
+ * calls only: an unanswered call was not ended by anyone in particular, and an internal call
+ * is not a customer conversation.
+ */
+export async function computeCallMix(
+  dateFrom: string | null | undefined,
+  dateTo: string | null | undefined,
+  allowedQueues: Scope = null,
+  allowedAgents: Scope = null,
+): Promise<CallMixResponse> {
+  const [df, dt] = defaultDates(dateFrom, dateTo);
+  const rows = await periodCallLogRows(df, dt, allowedQueues, allowedAgents, true);
+  const byStatus = new Map<string, CallStatusCount>();
+  const zero = (): EndedByCounts => ({ agent: 0, customer: 0, system: 0, unknown: 0 });
+  const endedBy = { inbound: zero(), outbound: zero() };
+  for (const r of rows) {
+    const status = pyStr(r.status || '').toUpperCase() || 'UNKNOWN';
+    let c = byStatus.get(status);
+    if (!c) byStatus.set(status, (c = { status, total: 0, inbound: 0, outbound: 0, internal: 0 }));
+    c.total += 1;
+    if (r.call_type === 'IN') c.inbound += 1;
+    else if (r.call_type === 'OUT') c.outbound += 1;
+    else c.internal += 1;
+    if (status === ANSWERED && (r.call_type === 'IN' || r.call_type === 'OUT')) {
+      const side = r.call_type === 'IN' ? endedBy.inbound : endedBy.outbound;
+      const party = pyStr(r.ended_by || '');
+      if (party === 'agent' || party === 'customer' || party === 'system') side[party] += 1;
+      else side.unknown += 1;
+    }
+  }
+  // The shared status order; anything it does not know goes last.
+  const order = new Map<string, number>(CALL_OUTCOMES.map((st, i) => [st, i]));
+  const statuses = [...byStatus.values()].sort(
+    (a, b) => (order.get(a.status) ?? 99) - (order.get(b.status) ?? 99) || a.status.localeCompare(b.status),
+  );
+  return { period: { from: df, to: dt }, total: rows.length, statuses, ended_by: endedBy };
+}
+
+/** Inbound calls to one dialled number (DID) in the period. */
+export interface DidVolume {
+  did: string;
+  /** The inbound route's name in the PBX, when it has one. */
+  name: string | null;
+  calls: number;
+  answered: number;
 }
 
 /** The daily trend alone (computeVolumeSeries without the hourly series). */
@@ -1980,7 +2209,7 @@ export async function refreshHourlyBucket(
                 GROUP BY linkedid
               ) x ON c.linkedid=x.linkedid AND c.sequence=x.ms
              ) last_leg ON first_leg.linkedid=last_leg.linkedid
-        WHERE first_leg.lastapp='Queue'
+        WHERE ${queueLegSql('first_leg')}
           ${realQueueCond()}
           AND first_leg.calldate >= ?
           AND first_leg.calldate < ?
@@ -2197,6 +2426,36 @@ export interface Segment {
  * failure is raised, not swallowed: an empty list here would read as "this agent did not
  * work", and the report would render its empty state over a dead DB.
  */
+/**
+ * Cut presence segments to the periods each extension was in the caller's scope (an agent who
+ * changed groups mid-shift counts for each team only for their own part of it). Lists without
+ * periods pass through unchanged.
+ */
+export function clipToPeriods<T extends { started_at: Date; ended_at: Date | null }>(
+  rows: T[],
+  extOf: (r: T) => string,
+  allowed: Scope | undefined,
+): T[] {
+  const periods = periodsOf(allowed);
+  if (!periods) return rows;
+  const at = (v: string) => new Date(v.replace(' ', 'T'));
+  const out: T[] = [];
+  for (const r of rows) {
+    const ps = periods[extOf(r)];
+    if (isUnbounded(ps)) {
+      out.push(r);
+      continue;
+    }
+    for (const [from, to] of ps as Period[]) {
+      const start = from && wall(at(from)) > wall(r.started_at) ? at(from) : r.started_at;
+      let end = r.ended_at;
+      if (to && (end === null || wall(at(to)) < wall(end))) end = at(to);
+      if (end === null || wall(end) > wall(start)) out.push({ ...r, started_at: start, ended_at: end });
+    }
+  }
+  return out;
+}
+
 export async function segmentRows(
   windowStart: string,
   windowEnd: string,
@@ -2233,7 +2492,7 @@ export async function segmentRows(
     if (sa !== sb) return sa < sb ? -1 : 1;
     return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
   });
-  return rows;
+  return opts.agentExt ? rows : clipToPeriods(rows, (r) => pyStr(r.agent_ext), opts.allowedAgents);
 }
 
 export interface Session {
@@ -2487,7 +2746,8 @@ export async function sideSegments(
         ${SEGMENT_LIMIT_SQL}`,
       [windowEnd, windowStart, ...params],
     );
-    for (const r of rows.reverse()) {
+    const kept = opts.agentExt ? rows : clipToPeriods(rows as Array<Row & { started_at: Date; ended_at: Date | null }>, (r) => pyStr(r.ext), opts.allowedAgents);
+    for (const r of kept.reverse()) {
       pushTo(out, pyStr(r.ext), {
         ext: pyStr(r.ext),
         started_at: r.started_at as Date,
@@ -2506,9 +2766,10 @@ export async function agentsWithQueues(): Promise<Set<string>> {
   try {
     const rows = await query(
       `SELECT DISTINCT ga.agent_ext
-         FROM group_agents ga
-         JOIN group_queues gq ON gq.group_id = ga.group_id
-         JOIN queues q ON q.extension = gq.queue_extension`,
+         FROM agent_group_history ga
+         JOIN queue_group_history gq ON gq.group_id = ga.group_id AND gq.effective_to IS NULL
+         JOIN queues q ON q.extension = gq.queue_extension
+        WHERE ga.effective_to IS NULL`,
     );
     return new Set(rows.map((r) => pyStr(r.agent_ext)).filter(Boolean));
   } catch (e) {
@@ -2561,7 +2822,7 @@ export async function outboundByExtension(df: string, dt: string, allowedAgents:
     const inScope = allowedAgents === null || allowedAgents === undefined ? null : new Set(allowedAgents.map(String));
     for (const r of await periodCallLogRows(df, dt, null, allowedAgents ?? null)) {
       const ext = sgetOr(r, 'extension');
-      if (!ext || !isDigits(ext) || (inScope && !inScope.has(ext))) continue;
+      if (!ext || !isDigits(ext) || (inScope && !inScopeAt(allowedAgents, ext, r.calldate))) continue;
       if (dget<unknown>(r, 'call_type', '') !== 'OUT') continue;
       let o = out.get(ext);
       if (!o) out.set(ext, (o = { calls: 0, talk_secs: 0 }));

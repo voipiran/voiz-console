@@ -15,11 +15,13 @@
 
 import { Controller, Req } from '@nestjs/common';
 import type { Request } from 'express';
+import { auditRequest } from '../../core/audit';
 import { getLogger } from '../../core/logger';
 import { dateIso } from '../../core/py';
-import { assertCallVisible, historyExtensions, isUnrestricted, type ScopeLike } from '../../core/scope';
+import { assertCallVisible, assertRecordingVisible, historyExtensions, historyQueues, isUnrestricted, recordingVisible, type ScopeLike } from '../../core/scope';
+import { apikeyPrincipalById, principalFromUserId } from '../../core/security';
 import * as dbm from '../../db/db-manager';
-import { LimitValueError } from '../../db/db-manager';
+import { LimitValueError, ReportQueryTimeoutError } from '../../db/db-manager';
 import type { Row } from '../../db/pool';
 import {
   buildCallJourneyFromCdr,
@@ -27,6 +29,7 @@ import {
   callLogPage,
   callStatus,
   type CallLogFilters,
+  type SecsRange,
   matchesCallLogFilters,
 } from '../../services/call-log';
 import {
@@ -40,6 +43,7 @@ import { HttpError } from '../http-error';
 import { FileResponse, RawResponse, spreadsheetSafe } from '../respond';
 import { Auth, Delete, Get, Patch, Post, principal } from '../routing';
 import { parseBody, pInt, pStr, qBool, qInt, qList, qStr, QueryParams, REQUIRED, v } from '../validation';
+import * as crypto from 'crypto';
 import * as fs from 'fs';
 
 const log = getLogger('api.routes.call_history');
@@ -51,9 +55,12 @@ export const CallNotificationUpdate = v.model({
 // The CSV export's row cap: a month of a busy queue, and still one bounded query.
 export const CALL_LOG_EXPORT_MAX_ROWS = 50_000;
 
-/** date_from as the list route defaults it: UTC today - 30 days, when no date was given. */
+/** date_from as the list route defaults it: 30 days before today on the PBX's clock, when no
+ *  date was given. Local, not UTC: toISOString() is a day behind for two hours every night here. */
 function defaultDateFrom(): string {
-  return new Date(Date.now() - 30 * 86400 * 1000).toISOString().slice(0, 10);
+  const d = new Date();
+  d.setDate(d.getDate() - 30);
+  return dateIso(d);
 }
 
 /** A comma-separated and/or repeated query parameter, upper/lower-cased as asked; null when absent. */
@@ -73,14 +80,48 @@ function qSet(q: QueryParams, name: string, upper = true): Set<string> | null {
  * used), call_type (IN/OUT/INTERNAL), app (queue/ivr/direct), route (a route or its side:
  * inbound/outbound/internal), each a comma list or repeated.
  */
+/** A whole number of seconds from 0, or null when absent; a 400 that names it otherwise. */
+function qSecs(q: QueryParams, name: string): number | null {
+  const s = (qStr(q, name, null) ?? '').trim();
+  if (!s) return null;
+  if (!/^\d{1,7}$/.test(s)) throw new HttpError(400, `${name} must be a whole number of seconds`);
+  return Number(s);
+}
+
+function qRange(q: QueryParams, name: string): SecsRange | null {
+  const min = qSecs(q, `min_${name}`);
+  const max = qSecs(q, `max_${name}`);
+  return min === null && max === null ? null : { min, max };
+}
+
 function qFilters(q: QueryParams): CallLogFilters {
   const status = qSet(q, 'status');
+  const rec = (qStr(q, 'has_recording', null) ?? '').trim();
   return {
     status: status ? new Set([...status].map((s) => callStatus(s) || s)) : null,
     callType: qSet(q, 'call_type'),
     app: qSet(q, 'app', false),
     route: qSet(q, 'route', false),
+    did: qSet(q, 'did', false),
+    queue: qSet(q, 'queue', false),
+    trunk: qSet(q, 'trunk', false),
+    hangupCause: qSet(q, 'hangup_cause', false),
+    endedBy: qSet(q, 'ended_by', false),
+    agent: qSet(q, 'agent', false),
+    number: (qStr(q, 'number', null) ?? '').trim() || null,
+    hasRecording: rec === '1' || rec === 'true' ? true : rec === '0' || rec === 'false' ? false : null,
+    duration: qRange(q, 'duration'),
+    talk: qRange(q, 'talk'),
+    wait: qRange(q, 'wait'),
   };
+}
+
+/** Exact Call ID / Unique ID: a whole id, never a pattern. */
+function qId(q: QueryParams, name: string): string | null {
+  const s = (qStr(q, name, null) ?? '').trim();
+  if (!s) return null;
+  if (s.length > 64 || !/^[\w.\-]+$/.test(s)) throw new HttpError(400, `${name} is not a call id`);
+  return s;
 }
 
 /** Role agent never sees supervision (see the module note); supervisors, admins and API keys do. */
@@ -137,7 +178,7 @@ const ENDED_BY_LABEL: Record<string, string> = { agent: 'Agent', customer: 'Cust
 
 export const CALL_LOG_CSV_HEADER = [
   'Date', 'Direction', 'From', 'To', 'Contact', 'Agent', 'Route', 'Queue', 'Duration (s)', 'Talk (s)',
-  'Status', 'Ended by', 'Recording', 'Call ID',
+  'Status', 'Ended by', 'Recording', 'Call ID', 'DID', 'Trunk', 'Hangup cause', 'Unique ID',
 ];
 
 /** One call-log row as the CSV line the Call History table shows. */
@@ -158,6 +199,10 @@ export function callLogCsvRow(r: Row): unknown[] {
     endedBy,
     r.recording_file ? 'Yes' : 'No',
     r.linkedid,
+    r.did ?? '',
+    r.trunk ?? '',
+    r.hangup_cause ?? '',
+    r.uniqueid ?? '',
   ];
 }
 
@@ -197,7 +242,10 @@ export class CallHistoryController {
     let dateFrom = qStr(q, 'date_from', null);
     const dateTo = qStr(q, 'date_to', null);
     const search = (qStr(q, 'search', null) || '').trim() || null;
-    if (!date && !dateFrom && !dateTo && !search) dateFrom = defaultDateFrom();
+    const callId = qId(q, 'call_id');
+    const uniqueId = qId(q, 'unique_id');
+    // A search or an exact id reaches all history; anything else defaults to 30 days.
+    if (!date && !dateFrom && !dateTo && !search && !callId && !uniqueId) dateFrom = defaultDateFrom();
     const p = principal(req);
     const agentView = hidesSupervision(p);
     const includeSupervision = !agentView && qBool(q, 'include_supervision', true);
@@ -209,14 +257,19 @@ export class CallHistoryController {
         dateFrom,
         dateTo,
         allowedExtensions: historyExtensions(p),
+        allowedQueues: historyQueues(p),
         search,
+        callId,
+        uniqueId,
         excludeSupervision: !includeSupervision,
+        handledOnly: agentView,
         supervision: !agentView,
         order: qStr(q, 'order', 'desc') === 'asc' ? 'asc' : 'desc',
         filters: qFilters(q),
       });
     } catch (e) {
       if (e instanceof LimitValueError) throw new HttpError(400, e.message);
+      if (e instanceof ReportQueryTimeoutError) throw new HttpError(503, 'The call history read took too long. Pick a shorter date range or narrow the search.');
       log.error('Error fetching call log: %s', e);
       throw new HttpError(500, 'Failed to fetch call log');
     }
@@ -239,8 +292,11 @@ export class CallHistoryController {
     const p = principal(req);
     const includeSupervision = !hidesSupervision(p) && qBool(q, 'include_supervision', false);
     const filters = qFilters(q);
-    if (!date && !dateFrom && !dateTo && !search) dateFrom = defaultDateFrom();
+    const callId = qId(q, 'call_id');
+    const uniqueId = qId(q, 'unique_id');
+    if (!date && !dateFrom && !dateTo && !search && !callId && !uniqueId) dateFrom = defaultDateFrom();
     const allowedExtensions = historyExtensions(p);
+    const allowedQueues = historyQueues(p);
 
     let rows: Row[];
     try {
@@ -250,13 +306,18 @@ export class CallHistoryController {
         dateFrom,
         dateTo,
         allowedExtensions,
+        allowedQueues,
         search,
+        callId,
+        uniqueId,
         excludeSupervision: !includeSupervision,
+        handledOnly: hidesSupervision(p),
         enrich: false,
         outcomes: true,
         supervision: false,
       });
     } catch (e) {
+      if (e instanceof ReportQueryTimeoutError) throw new HttpError(503, 'The call history read took too long. Pick a shorter date range or narrow the search.');
       log.error('Error exporting call log: %s', e);
       throw new HttpError(500, 'Failed to fetch call log');
     }
@@ -323,7 +384,7 @@ export class CallHistoryController {
     const p = principal(req);
     let legs = await dbm.getCallLegs({ uniqueid: callId });
     if (!legs.length) legs = await dbm.getCallLegs({ linkedid: callId });
-    await assertCallVisible(p, legs);
+    await assertRecordingVisible(p, legs);
     assertNotHiddenSupervision(p, legs);
     if (!legs.length) throw new HttpError(404, 'Call not found');
     const leg = legs.some((l) => String(l.uniqueid ?? '') === callId) ? callId : String(legs[0].uniqueid ?? '');
@@ -332,6 +393,7 @@ export class CallHistoryController {
     // Resolve the basename inside the recordings root, as /api/recordings/{path} does.
     const resolved = await resolveRecordingRequest(pyBasename(recordingfile));
     if (!resolved.path) throw new HttpError(404, 'Recording not found');
+    if (!/^bytes=(?!0-)/.test(String(req.headers?.range ?? ''))) auditRequest(req, 'download', 'recording', callId);
     return new FileResponse(resolved.path, {
       contentType: recordingContentType(resolved.path),
       filename: pyBasename(resolved.path),
@@ -347,7 +409,7 @@ export class CallHistoryController {
     const p = principal(req);
     if (historyExtensions(p) !== null) {
       const legs = await dbm.getCallLegs({ uniqueid });
-      await assertCallVisible(p, legs);
+      await assertRecordingVisible(p, legs);
       assertNotHiddenSupervision(p, legs);
     }
     let data: Row | null;
@@ -526,20 +588,117 @@ export class CallHistoryController {
     // Express 5 hands a named wildcard over as its decoded segments.
     const raw: unknown = req.params.file_path;
     const filePath = Array.isArray(raw) ? raw.join('/') : pStr(raw);
-    const resolved = await resolveRecordingRequest(filePath);
-    if (resolved.status === 403) throw new HttpError(403, 'Access denied');
-    if (resolved.status === 404 || !resolved.path) throw new HttpError(404, 'Recording not found');
+    const resolved = await authorizedRecordingPath(req, filePath);
+    // Range requests of one playback would each be a row: the first chunk (or whole file) only.
+    if (!/^bytes=(?!0-)/.test(String(req.headers?.range ?? ''))) auditRequest(req, 'download', 'recording', pyBasename(resolved));
+    return recordingFile(resolved);
+  }
+
+  /**
+   * A short-lived link that plays one recording without a header, for `<audio src>`.
+   *
+   * Fetching the file with the Bearer header meant the browser downloaded all of it before a
+   * second played, and could not seek into the part not yet downloaded. The link lets the
+   * browser stream it with Range requests. The same sandbox and per-call scope checks as
+   * /api/recordings/{path} run here, once; the link is signed for that one resolved file and
+   * expires, so it is never a credential for anything else (the access token stays out of URLs).
+   */
+  @Get('/api/recording/stream-link')
+  @Auth({ scope: 'cdr:read' })
+  async recordingStreamLink(@Req() req: Request) {
+    const filePath = (qStr(req.query as QueryParams, 'path', null) || '').trim();
+    if (!filePath) throw new HttpError(400, 'path is required');
+    const resolved = await authorizedRecordingPath(req, filePath);
+    const expires = Math.floor(Date.now() / 1000) + STREAM_LINK_TTL_SECS;
     const p = principal(req);
-    // Authorize on the RESOLVED name, so a rewritten basename is the one checked. Admins
-    // and API keys skip the lookup.
-    if (historyExtensions(p) !== null) {
+    auditRequest(req, 'play', 'recording', pyBasename(resolved));
+    const owner = p.api_key ? { k: p.api_key_id ?? null } : { u: p.id };
+    return { url: `/api/recording/stream/${signStreamToken(resolved, expires, owner)}`, expires_in: STREAM_LINK_TTL_SECS };
+  }
+
+  /**
+   * Serves the file a stream link was signed for. The link names who asked for it: their
+   * account (or key) must still exist and still be allowed to see the call, so a link that
+   * leaks, or outlives a move to another team, plays nothing.
+   */
+  @Get('/api/recording/stream/:token')
+  @Auth('public')
+  async streamRecording(@Req() req: Request) {
+    const signed = verifyStreamToken(pStr(req.params.token));
+    if (signed === null) throw new HttpError(401, 'Invalid or expired recording link');
+    const owner =
+      signed.userId !== null ? await principalFromUserId(signed.userId) : signed.keyId !== null ? await apikeyPrincipalById(signed.keyId) : null;
+    if (!owner) throw new HttpError(401, 'Invalid or expired recording link');
+    // Re-checked at serve time: the file may have been deleted, or the root moved, since.
+    const resolved = await resolveRecordingRequest(signed.file);
+    if (resolved.status !== undefined || !resolved.path) throw new HttpError(404, 'Recording not found');
+    if (historyExtensions(owner) !== null) {
       const legs = await dbm.getCallLegs({ recordingfile: pyBasename(resolved.path) });
-      await assertCallVisible(p, legs);
-      assertNotHiddenSupervision(p, legs);
+      if (!recordingVisible(owner, legs)) throw new HttpError(403, 'Not allowed to view this call');
     }
-    return new FileResponse(resolved.path, {
-      contentType: recordingContentType(resolved.path),
-      filename: pyBasename(resolved.path),
-    });
+    return recordingFile(resolved.path);
+  }
+}
+
+function recordingFile(p: string): FileResponse {
+  return new FileResponse(p, { contentType: recordingContentType(p), filename: pyBasename(p) });
+}
+
+/**
+ * The sandbox and scope checks of /api/recordings/{path}: the path resolved inside the
+ * recordings root (a bare basename through the recordings index), then the per-call scope
+ * check on the RESOLVED name, so a rewritten basename is the one checked. Admins and API keys
+ * skip the lookup. Returns the resolved file.
+ */
+async function authorizedRecordingPath(req: Request, filePath: string): Promise<string> {
+  const resolved = await resolveRecordingRequest(filePath);
+  if (resolved.status === 403) throw new HttpError(403, 'Access denied');
+  if (resolved.status === 404 || !resolved.path) throw new HttpError(404, 'Recording not found');
+  const p = principal(req);
+  if (historyExtensions(p) !== null) {
+    const legs = await dbm.getCallLegs({ recordingfile: pyBasename(resolved.path) });
+    await assertRecordingVisible(p, legs);
+    assertNotHiddenSupervision(p, legs);
+  }
+  return resolved.path;
+}
+
+// ---------------------------------------------------------------------------
+// Stream links: HMAC-signed {file, expiry}, keyed per process
+// ---------------------------------------------------------------------------
+
+/**
+ * Long enough for a long call to be paused and resumed (each seek is a fresh Range request on
+ * the same link); a player whose link has lapsed asks for a new one.
+ */
+export const STREAM_LINK_TTL_SECS = 30 * 60;
+
+// A restart invalidates outstanding links, which players recover from by asking again; in
+// exchange no key is stored anywhere.
+const STREAM_KEY = crypto.randomBytes(32);
+
+/** Who a stream link was made for: a user id (`u`) or an API key id (`k`). */
+export type StreamOwner = { u?: number | null; k?: number | null };
+
+export function signStreamToken(file: string, expires: number, owner: StreamOwner = {}): string {
+  const payload = Buffer.from(JSON.stringify({ f: file, e: expires, ...owner }), 'utf8').toString('base64url');
+  const sig = crypto.createHmac('sha256', STREAM_KEY).update(payload).digest().toString('base64url');
+  return `${payload}.${sig}`;
+}
+
+/** The file and owner a token was signed for, or null when it is forged, malformed or expired. */
+export function verifyStreamToken(token: string, now = Date.now()): { file: string; userId: number | null; keyId: number | null } | null {
+  const dot = token.indexOf('.');
+  if (dot <= 0) return null;
+  const payload = token.slice(0, dot);
+  const given = Buffer.from(token.slice(dot + 1), 'base64url');
+  const expected = crypto.createHmac('sha256', STREAM_KEY).update(payload).digest();
+  if (given.length !== expected.length || !crypto.timingSafeEqual(given, expected)) return null;
+  try {
+    const { f, e, u, k } = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as { f?: unknown; e?: unknown; u?: unknown; k?: unknown };
+    if (typeof f !== 'string' || typeof e !== 'number' || e * 1000 < now) return null;
+    return { file: f, userId: typeof u === 'number' ? u : null, keyId: typeof k === 'number' ? k : null };
+  } catch {
+    return null;
   }
 }

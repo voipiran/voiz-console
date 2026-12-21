@@ -10,6 +10,7 @@
 
 import { getLogger, pyStr } from '../../core/logger';
 import { isoformat, truthy } from '../../core/py';
+import { isUnbounded, periodsOf, type Period } from '../../core/scope';
 import { callStatus } from '../../services/call-outcomes';
 import { execute, keysetPage, likeEscape, placeholders, query, queryOne } from '../pool';
 import type { KeysetPage, Params, Row, SqlValue } from '../pool';
@@ -57,6 +58,84 @@ function cdrExtensionMatch(extensions: SqlValue[]): [string, Params] {
     'OR src IN (' + ph + '))';
   return [sql, [...extensions, ...extensions, ...extensions]];
 }
+
+/**
+ * A scope match split by period: keys with no time limit share one term (the usual case,
+ * and exactly the old SQL); keys limited to the same period share a term with
+ * `calldate >= from AND calldate < to` -- calldate of the LEG, so a leg belongs to whoever
+ * owned the extension or queue when it started.
+ */
+export function datedTerms(
+  keys: string[],
+  periods: Record<string, Period[]> | null,
+  match: (keys: SqlValue[]) => [string, Params],
+): Array<[string, Params]> {
+  const unbounded: string[] = [];
+  const buckets = new Map<string, { period: Period; keys: string[] }>();
+  for (const k of keys) {
+    const ps = periods?.[k];
+    if (isUnbounded(ps)) {
+      unbounded.push(k);
+      continue;
+    }
+    for (const period of ps as Period[]) {
+      const id = `${period[0]}|${period[1]}`;
+      const b = buckets.get(id) ?? { period, keys: [] };
+      b.keys.push(k);
+      buckets.set(id, b);
+    }
+  }
+  const out: Array<[string, Params]> = [];
+  if (unbounded.length) out.push(match(unbounded));
+  for (const { period, keys: ks } of buckets.values()) {
+    const [sql, params] = match(ks);
+    const conds: string[] = [];
+    const p: Params = [];
+    if (period[0]) {
+      conds.push('calldate >= ?');
+      p.push(period[0]);
+    }
+    if (period[1]) {
+      conds.push('calldate < ?');
+      p.push(period[1]);
+    }
+    out.push([`(${[...conds, sql].join(' AND ')})`, [...p, ...params]]);
+  }
+  if (!out.length) out.push(['1=0', []]);
+  return out;
+}
+
+/**
+ * Of these calls, the ones with a leg of one of `extensions` that started inside that
+ * extension's periods (the list's own periods, see core/scope withPeriods). `answered`: only
+ * legs that were answered, so a queue ring the extension let go by does not count.
+ */
+export async function linkedidsWithExtensions(
+  linkedids: string[],
+  extensions: readonly unknown[],
+  opts: { answered?: boolean } = {},
+): Promise<Set<string>> {
+  const out = new Set<string>();
+  if (!linkedids.length || !extensions.length) return out;
+  const terms = datedTerms(extensions.map(pyStr), periodsOf(extensions), cdrExtensionMatch);
+  const sql = terms.map((t) => t[0]).join(' OR ');
+  const params = terms.flatMap((t) => t[1]);
+  const answered = opts.answered ? " AND disposition = 'ANSWERED'" : '';
+  // A filtered Call History scan can hand over tens of thousands of calls: keep each
+  // statement well under the 65 535 placeholders a prepared statement may carry.
+  for (let i = 0; i < linkedids.length; i += LINKEDID_CHUNK) {
+    const chunk = linkedids.slice(i, i + LINKEDID_CHUNK);
+    const rows = await query(
+      `SELECT DISTINCT linkedid FROM cdr WHERE linkedid IN (${placeholders(chunk.length)}) AND (${sql})${answered}`,
+      [...chunk, ...params],
+      'cdr',
+    );
+    for (const r of rows) out.add(pyStr(r.linkedid));
+  }
+  return out;
+}
+
+const LINKEDID_CHUNK = 2000;
 
 // ===========================================================================
 // Call History search
@@ -134,6 +213,11 @@ export async function callSearchSql(search: unknown): Promise<[string, Params]> 
   const like = '%' + likeEscape(term) + '%';
   const parts = ['linkedid LIKE ?', 'uniqueid LIKE ?', 'src LIKE ?', 'dst LIKE ?', 'cnam LIKE ?'];
   const params: Params = [like, like, like, like, like];
+  // The number the caller dialled, where the CDR records it.
+  if (await cdrHasColumn('did')) {
+    parts.push('did LIKE ?');
+    params.push(like);
+  }
   const [exts, tails] = await namesMatching(term);
   if (exts.length) {
     const [sql, extParams] = cdrExtensionMatch(exts);
@@ -322,7 +406,7 @@ export async function getCallLegs(
   opts: { linkedid?: string | null; uniqueid?: string | null; recordingfile?: string | null } = {},
 ): Promise<Row[]> {
   // lastapp: a ChanSpy leg is supervision, which the controller hides from agents.
-  const cols = 'linkedid, uniqueid, src, dst, channel, dstchannel, lastapp';
+  const cols = 'linkedid, uniqueid, calldate, disposition, src, dst, channel, dstchannel, lastapp, dcontext';
   try {
     let lid: string | null = null;
     if (truthy(opts.linkedid) && pyStr(opts.linkedid).trim()) {
@@ -358,15 +442,41 @@ export interface CallLogQuery {
   date?: string | null;
   dateFrom?: string | null;
   dateTo?: string | null;
-  allowedExtensions?: SqlValue[] | null;
+  allowedExtensions?: readonly SqlValue[] | null;
+  /**
+   * With allowedExtensions: queues whose calls are also in scope, whoever (if anyone) took
+   * them. A supervisor runs their queues: a caller who gave up in one never reached an agent,
+   * so the extension scope alone dropped every abandoned call from their Call History and
+   * reports while the Dashboard counted it. null / [] = none (agents).
+   */
+  allowedQueues?: readonly SqlValue[] | null;
   search?: string | null;
+  /** Exact Call ID: the call whose linkedid this is. */
+  callId?: string | null;
+  /** Exact Unique ID: the call one of whose legs has this uniqueid. */
+  uniqueId?: string | null;
   /** Leave out supervision calls (ChanSpy legs): what an agent's history never shows. */
   excludeSupervision?: boolean;
+  /**
+   * An agent's own history: of the calls their extensions touched, only those they answered
+   * a leg of (placed or took, a transfer included) and those nobody answered (missed,
+   * abandoned). A call a colleague answered after it rang them is the colleague's.
+   */
+  handledOnly?: boolean;
   /** 'desc' (newest first, the default) or 'asc'. */
   order?: 'asc' | 'desc' | null;
 }
 
+/** SQL: a leg someone picked up (answered, with a party on the far end; not an IVR or MOH answer). */
+export const PARTY_ANSWERED_SQL = "disposition = 'ANSWERED' AND dstchannel <> ''";
+
 /** Python's ValueError for a bad `limit`: not a database error, so it propagates. */
+/** A call-log read the server cancelled at REPORT_QUERY_TIMEOUT_SECS: a 503, never "no calls". */
+export class ReportQueryTimeoutError extends Error {}
+
+/** Seconds a call-log read may run before MariaDB cancels it. */
+export const REPORT_QUERY_TIMEOUT_SECS = 60;
+
 export class LimitValueError extends Error {
   constructor(message: string) {
     super(message);
@@ -416,10 +526,36 @@ async function callLogFilter(opts: CallLogQuery): Promise<CallLogFilter> {
   const dateFrom = opts.dateFrom ?? null;
   const dateTo = opts.dateTo ?? null;
   const allowedExtensions = opts.allowedExtensions ?? null;
+  const allowedQueues = allowedExtensions !== null ? (opts.allowedQueues ?? []).map((q) => pyStr(q)).filter(Boolean) : [];
+  const extPeriods = periodsOf(allowedExtensions);
+  const queuePeriods = periodsOf(opts.allowedQueues);
   const search = truthy(opts.search) ? pyStr(opts.search).trim() : '';
   const out: CallLogFilter = { none: false, subWhere: '', subParams: [], conditions: [], params: [] };
-
-  if (allowedExtensions !== null && !allowedExtensions.length) {
+  // The scope as one condition on a linkedid: a leg of an allowed extension, or the call
+  // entered an allowed queue (lastapp Queue, or hung up in the queue's greeting) -- each only
+  // for legs that started inside the key's periods (dated scope).
+  const scopeSql = (): [string, Params] => {
+    const parts: string[] = [];
+    const params: Params = [];
+    if (allowedExtensions && allowedExtensions.length) {
+      for (const [sql, p] of datedTerms(allowedExtensions.map(pyStr), extPeriods, cdrExtensionMatch)) {
+        parts.push(sql);
+        params.push(...p);
+      }
+    }
+    if (allowedQueues.length) {
+      const queueMatch = (qs: SqlValue[]): [string, Params] => [
+        `(dst IN (${placeholders(qs.length)}) AND (lastapp = 'Queue' OR dcontext = 'ext-queues'))`,
+        [...qs],
+      ];
+      for (const [sql, p] of datedTerms(allowedQueues, queuePeriods, queueMatch)) {
+        parts.push(sql);
+        params.push(...p);
+      }
+    }
+    return [parts.length > 1 ? '(' + parts.join(' OR ') + ')' : parts[0], params];
+  };
+  if (allowedExtensions !== null && !allowedExtensions.length && !allowedQueues.length) {
     out.none = true;
     return out;
   }
@@ -440,12 +576,22 @@ async function callLogFilter(opts: CallLogQuery): Promise<CallLogFilter> {
     }
   }
 
-  if (search) {
-    const [searchSql, searchParams] = await callSearchSql(search);
+  // Each leg-level match (the free search, an exact Call ID, an exact Unique ID) selects the
+  // calls one of whose legs it matches; several together keep the calls ALL of them select,
+  // even when each matches a different leg.
+  const legMatches: Array<[string, Params]> = [];
+  if (search) legMatches.push(await callSearchSql(search));
+  const callId = truthy(opts.callId) ? pyStr(opts.callId).trim() : '';
+  const uniqueId = truthy(opts.uniqueId) ? pyStr(opts.uniqueId).trim() : '';
+  if (callId) legMatches.push(['linkedid = ?', [callId]]);
+  if (uniqueId) legMatches.push(['uniqueid = ?', [uniqueId]]);
+  let matchedSet = null as Set<string> | null;
+  const overflow: Array<[string, Params]> = [];
+  for (const [searchSql, searchParams] of legMatches) {
     const scanConds = [...subConds, searchSql];
     const scanParams: Params = [...subParams, ...searchParams];
     if (allowedExtensions !== null) {
-      const [extSql, extParams] = cdrExtensionMatch(allowedExtensions);
+      const [extSql, extParams] = scopeSql();
       scanConds.push('linkedid IN (SELECT linkedid FROM cdr WHERE ' + extSql + ')');
       scanParams.push(...extParams);
     }
@@ -454,18 +600,30 @@ async function callLogFilter(opts: CallLogQuery): Promise<CallLogFilter> {
       [...scanParams, SEARCH_PUSHDOWN_MAX + 1],
       'cdr',
     );
-    const matched = scanned.filter((r) => truthy(r.linkedid)).map((r) => r.linkedid as SqlValue);
-    if (!matched.length) {
+    const ids = scanned.filter((r) => truthy(r.linkedid)).map((r) => pyStr(r.linkedid));
+    if (!ids.length) {
       out.none = true;
       return out;
     }
-    if (matched.length <= SEARCH_PUSHDOWN_MAX) {
-      subConds.push('linkedid IN (' + placeholders(matched.length) + ')');
-      subParams.push(...matched);
-    } else {
-      out.conditions.push('first_leg.linkedid IN (SELECT linkedid FROM cdr WHERE ' + searchSql + ')');
-      out.params.push(...searchParams);
+    if (ids.length > SEARCH_PUSHDOWN_MAX) {
+      overflow.push([searchSql, searchParams]);
+      continue;
     }
+    const prev: Set<string> | null = matchedSet;
+    matchedSet = new Set(prev ? ids.filter((id) => prev.has(id)) : ids);
+    if (!matchedSet.size) {
+      out.none = true;
+      return out;
+    }
+  }
+  if (matchedSet) {
+    const ids = [...matchedSet] as SqlValue[];
+    subConds.push('linkedid IN (' + placeholders(ids.length) + ')');
+    subParams.push(...ids);
+  }
+  for (const [searchSql, searchParams] of overflow) {
+    out.conditions.push('first_leg.linkedid IN (SELECT linkedid FROM cdr WHERE ' + searchSql + ')');
+    out.params.push(...searchParams);
   }
   out.subWhere = subConds.length ? 'WHERE ' + subConds.join(' AND ') : '';
   out.subParams = subParams;
@@ -487,9 +645,26 @@ async function callLogFilter(opts: CallLogQuery): Promise<CallLogFilter> {
   // outbound, the `dstchannel` inbound/queue -- and usually on an intermediate leg (queue
   // answer, transfer), so every leg is scanned and collapsed via linkedid.
   if (allowedExtensions !== null) {
-    const [extSql, extParams] = cdrExtensionMatch(allowedExtensions);
+    const [extSql, extParams] = scopeSql();
     out.conditions.push('first_leg.linkedid IN (SELECT linkedid FROM cdr WHERE ' + extSql + ')');
     out.params.push(...extParams);
+    if (opts.handledOnly && allowedExtensions.length) {
+      // Theirs: a leg of theirs was answered, or nobody's was. The answered-legs scan is
+      // bounded by the same window as the list.
+      const parts: string[] = [];
+      const params: Params = [];
+      for (const [sql, p] of datedTerms(allowedExtensions.map(pyStr), extPeriods, cdrExtensionMatch)) {
+        parts.push(sql);
+        params.push(...p);
+      }
+      // linkedid IS NOT NULL: one NULL in a NOT IN list makes it match nothing.
+      const answeredWhere = [...subConds, PARTY_ANSWERED_SQL, 'linkedid IS NOT NULL'].join(' AND ');
+      out.conditions.push(
+        `(first_leg.linkedid IN (SELECT linkedid FROM cdr WHERE (${parts.join(' OR ')}) AND disposition = 'ANSWERED')` +
+          ` OR first_leg.linkedid NOT IN (SELECT linkedid FROM cdr WHERE ${answeredWhere}))`,
+      );
+      out.params.push(...params, ...subParams);
+    }
   }
   if (opts.excludeSupervision) out.conditions.push('NOT ' + SUPERVISION_FIRST_LEG_SQL);
   return out;
@@ -548,6 +723,9 @@ export async function getCallLogFromDb(opts: CallLogQuery = {}): Promise<Row[]> 
     const f = await callLogFilter(opts);
     if (f.none) return [];
     const subWhere = f.subWhere;
+    // The DID the caller dialled, from whichever leg carries it (FreePBX sets CDR(did) on the
+    // inbound leg). Only where the CDR has the column: older schemas (Issabel) may not.
+    const hasDid = await cdrHasColumn('did');
 
     let sql = `
             SELECT
@@ -572,6 +750,7 @@ export async function getCallLogFromDb(opts: CallLogQuery = {}): Promise<Row[]> 
                 leg_count.total_legs AS call_journey_count,
                 leg_count.party_answered,
                 leg_count.queue_legs,
+                ${hasDid ? 'leg_count.did,' : ''}
                 CASE
                     WHEN first_leg.dcontext LIKE '%queue%' THEN 'queue'
                     WHEN first_leg.dcontext LIKE '%ivr%'   THEN 'ivr'
@@ -599,7 +778,8 @@ export async function getCallLogFromDb(opts: CallLogQuery = {}): Promise<Row[]> 
                        COUNT(*) AS total_legs,
                        MAX(DATE_ADD(calldate, INTERVAL duration SECOND)) AS ended_at,
                        MAX(CASE WHEN billsec > 0 AND dstchannel <> '' AND disposition = 'ANSWERED' THEN 1 ELSE 0 END) AS party_answered,
-                       SUM(CASE WHEN lastapp = 'Queue' THEN 1 ELSE 0 END) AS queue_legs
+                       SUM(CASE WHEN lastapp = 'Queue' OR dcontext = 'ext-queues' THEN 1 ELSE 0 END) AS queue_legs
+                       ${hasDid ? ", MAX(NULLIF(did, '')) AS did" : ''}
                 FROM cdr
                 ${subWhere}
                 GROUP BY linkedid
@@ -635,11 +815,80 @@ export async function getCallLogFromDb(opts: CallLogQuery = {}): Promise<Row[]> 
       params.push(limit);
     }
 
-    data = await query(sql, params, 'cdr');
+    // Split materialization off for this statement: MariaDB 10.11 returned a wrong (much
+    // shorter) list with it on -- see noSplitMaterialized.
+    data = await query((await noSplitMaterialized()) + sql, params, 'cdr');
   } catch (e) {
+    // Cancelled at the time cap: say so, rather than answer an empty list that reads as "no calls".
+    const err = e as { errno?: number; code?: string };
+    if (err && (err.errno === 1969 || err.code === 'ER_STATEMENT_TIMEOUT')) {
+      log.warning('Call log read cancelled after %ss', REPORT_QUERY_TIMEOUT_SECS);
+      throw new ReportQueryTimeoutError('The call history read took too long');
+    }
     log.warning('⚠️  Database error getting call log: %s', e);
   }
   return data;
+}
+
+const cdrColumns = new Map<string, Promise<boolean>>();
+
+/** Whether asteriskcdrdb.cdr has `column` (asked once per process; a failed read asks again). */
+export function cdrHasColumn(column: string): Promise<boolean> {
+  let hit = cdrColumns.get(column);
+  if (!hit) {
+    hit = (async () => {
+      try {
+        const rows = await query(
+          "SELECT 1 FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'cdr' AND COLUMN_NAME = ?",
+          [column],
+          'cdr',
+        );
+        return rows.length > 0;
+      } catch (e) {
+        log.debug('cdr column check (%s) failed: %s', column, e);
+        cdrColumns.delete(column);
+        return false;
+      }
+    })();
+    cdrColumns.set(column, hit);
+  }
+  return hit;
+}
+
+/** Cached: '' or the SET STATEMENT prefix, once the server has been asked. */
+let splitPrefix: Promise<string> | null = null;
+
+/**
+ * The prefix that turns off MariaDB's split-materialized ("lateral derived") optimisation for
+ * one statement. On MariaDB 10.11 it returns WRONG rows for the call-log query (GROUP BY
+ * linkedid derived tables joined on linkedid): a day of 53 calls listed 1, while the header
+ * count was right; with it off all 53 come back at the same speed. '' where the server has no
+ * such switch (MySQL, MariaDB before 10.3 such as Issabel 5's 5.5): SET STATEMENT is not there
+ * either, and neither is the bug.
+ */
+export function noSplitMaterialized(): Promise<string> {
+  if (!splitPrefix) {
+    splitPrefix = (async () => {
+      try {
+        const row = await queryOne('SELECT @@optimizer_switch AS sw', [], 'cdr');
+        // max_statement_time caps the read (a huge range would otherwise hold a connection for
+        // minutes); both settings exist wherever split_materialized does (MariaDB 10.3+).
+        return /split_materialized=/.test(pyStr(row?.sw ?? ''))
+          ? `SET STATEMENT optimizer_switch='split_materialized=off', max_statement_time=${REPORT_QUERY_TIMEOUT_SECS} FOR `
+          : '';
+      } catch (e) {
+        log.debug('optimizer_switch read failed: %s', e);
+        splitPrefix = null; // ask again next time
+        return '';
+      }
+    })();
+  }
+  return splitPrefix;
+}
+
+/** Tests: forget the cached answer. */
+export function resetSplitMaterializedCache(): void {
+  splitPrefix = null;
 }
 
 /**
@@ -947,7 +1196,11 @@ export interface RecordingsQuery {
 }
 
 function recordingsWhere(opts: RecordingsQuery, params: Params): string {
-  const conds = ['recordingfile IS NOT NULL', "recordingfile != ''"];
+  // Answered calls only: the dialplan names the file when the call starts, before anyone
+  // answers. An unanswered or busy call has no audio and its empty file is deleted, but the
+  // CDR keeps the name, so every missed call listed as an unplayable row. A sub-second
+  // answered call (billsec 0) still shows.
+  const conds = ['recordingfile IS NOT NULL', "recordingfile != ''", "disposition = 'ANSWERED'"];
   if (opts.search) {
     const like = '%' + likeEscape(String(opts.search).trim()) + '%';
     conds.push('(src LIKE ? OR dst LIKE ? OR uniqueid LIKE ? OR linkedid LIKE ?)');
@@ -1026,3 +1279,81 @@ export async function getCdrRecordingfile(uniqueid: string | null | undefined): 
     return null;
   }
 }
+
+/**
+ * One RTP leg's Asterisk RTPAUDIOQOS ("ssrc=..;lp=..;rxjitter=..;.."), captured from the AMI
+ * VarSet chan_pjsip raises on that channel as it hangs up. Deterministic per leg, unlike the
+ * CDR userfield, which holds whichever leg hung up first.
+ *   agent   = Asterisk <-> the agent's browser / app / desk phone (PJSIP endpoint = extension)
+ *   carrier = Asterisk <-> the trunk, i.e. the customer's side
+ */
+export interface CallQosLeg {
+  leg: 'agent' | 'carrier';
+  /** The agent's extension on an agent leg; null on a carrier leg. */
+  extension: string | null;
+  /** The Asterisk channel, e.g. PJSIP/1014-00000c76. */
+  channel: string;
+  qos: string;
+  /** Read from Asterisk a few seconds after the leg answered; null when the leg was shorter. */
+  codec: string | null;
+  /** Where Asterisk sent this leg's audio (CHANNEL(rtp,dest)), "ip:port". */
+  media_addr: string | null;
+  /** The SIP signalling peer (CHANNEL(pjsip,remote_addr)); 127.0.0.1 for browsers and apps. */
+  signal_addr: string | null;
+  /** From this leg answering to it hanging up. */
+  connected_seconds: number | null;
+}
+
+/** Save one leg's RTPAUDIOQOS (Asterisk sets it once per channel; a repeat just refreshes it). */
+export async function saveCallLegQos(row: {
+  linkedid: string; uniqueid: string; channel: string; leg: CallQosLeg['leg']; extension: string | null; qos: string;
+  codec: string | null; media_addr: string | null; signal_addr: string | null; connected_seconds: number | null;
+}): Promise<boolean> {
+  const cut = (v: string | null, n: number) => (v === null ? null : v.slice(0, n));
+  try {
+    await execute(
+      `INSERT INTO call_leg_qos (linkedid, uniqueid, channel, leg, extension, qos, codec, media_addr, signal_addr, connected_seconds)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               ON DUPLICATE KEY UPDATE qos=VALUES(qos),
+                   codec=COALESCE(VALUES(codec), codec), media_addr=COALESCE(VALUES(media_addr), media_addr),
+                   signal_addr=COALESCE(VALUES(signal_addr), signal_addr),
+                   connected_seconds=COALESCE(VALUES(connected_seconds), connected_seconds)`,
+      [row.linkedid, row.uniqueid, row.channel.slice(0, 128), row.leg, row.extension, row.qos.slice(0, 512),
+        cut(row.codec, 32), cut(row.media_addr, 64), cut(row.signal_addr, 64), row.connected_seconds],
+    );
+    return true;
+  } catch (e) {
+    log.warning('⚠️  DB error saving call_leg_qos (%s): %s', row.uniqueid, e);
+    return false;
+  }
+}
+
+/** Every leg's QoS for these calls, keyed by linkedid, oldest first. One query for the page. */
+export async function getCallLegQosByLinkedids(linkedids: unknown[]): Promise<Record<string, CallQosLeg[]>> {
+  const ids = [...new Set(linkedids.filter((x) => truthy(x)).map((x) => pyStr(x)))];
+  if (!ids.length) return {};
+  const out: Record<string, CallQosLeg[]> = {};
+  try {
+    const rows = await query(
+      `SELECT linkedid, leg, extension, channel, qos, codec, media_addr, signal_addr, connected_seconds
+                FROM call_leg_qos WHERE linkedid IN (${placeholders(ids.length)}) ORDER BY id`,
+      ids,
+    );
+    for (const r of rows) {
+      (out[pyStr(r.linkedid)] ??= []).push({
+        leg: r.leg === 'agent' ? 'agent' : 'carrier',
+        extension: r.extension === null || r.extension === undefined ? null : pyStr(r.extension),
+        channel: pyStr(r.channel),
+        qos: pyStr(r.qos),
+        codec: r.codec ? pyStr(r.codec) : null,
+        media_addr: r.media_addr ? pyStr(r.media_addr) : null,
+        signal_addr: r.signal_addr ? pyStr(r.signal_addr) : null,
+        connected_seconds: r.connected_seconds === null || r.connected_seconds === undefined ? null : Number(r.connected_seconds),
+      });
+    }
+  } catch (e) {
+    log.warning('⚠️  DB error fetching call_leg_qos: %s', e);
+  }
+  return out;
+}
+

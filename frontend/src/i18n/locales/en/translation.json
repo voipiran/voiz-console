@@ -9,13 +9,9 @@
     "ar": "Arabic",
     "es": "Spanish",
     "pt": "Portuguese",
-    "uk": "Ukrainian"
+    "uk": "Ukrainian",
+    "fa": "Persian"
   },
-"language": {
-  "select": "زبان",
-  "en": "English",
-  "fa": "فارسی"
-},
   "nav": {
     "extensions": "Extensions",
     "activeCalls": "Active calls",
@@ -40,7 +36,8 @@
       "work": "Work"
     },
     "main": "Main navigation",
-    "teams": "Teams"
+    "teams": "Teams",
+    "myPerformance": "My Performance"
   },
   "header": {
     "softphoneRegistered": "Softphone (registered)",
@@ -62,7 +59,12 @@
     "markAllRead": "Mark all as read",
     "archive": "Archive",
     "lastUpdate": "Last update",
-    "monitor": "Monitor"
+    "monitor": "Monitor",
+    "profile": "Profile & preferences",
+    "preferences": "Preferences",
+    "appearance": "Appearance",
+    "light": "Light",
+    "dark": "Dark"
   },
   "stats": {
     "extensions": "Extensions",
@@ -113,7 +115,14 @@
     "noMatches": "No extensions match these filters.",
     "noMatchesTitle": "No matching extensions",
     "search": "Search extensions",
-    "searchPlaceholder": "Search by number or name"
+    "searchPlaceholder": "Search by number or name",
+    "today": {
+      "label": "Today",
+      "calls": "calls",
+      "answered": "answered",
+      "missed": "missed",
+      "open": "Open today's calls"
+    }
   },
   "activeCalls": {
     "noActiveCalls": "No active calls",
@@ -185,7 +194,8 @@
     "pauseReason": "Reason",
     "pickReason": "Pick a reason",
     "pauseTitle": "Set {{member}} Not Ready",
-    "pauseHint": "Not Ready is always recorded with a reason, so adherence can tell work from breaks."
+    "pauseHint": "Not Ready is always recorded with a reason, so adherence can tell work from breaks.",
+    "longestWait": "Longest wait"
   },
   "agentBoard": {
     "tab": "Agents",
@@ -278,7 +288,9 @@
       "audioScore": "Audio score (MES)",
       "rtt": "RTT (round trip time)",
       "packets": "{{count}} packets",
-      "customer": "Customer"
+      "customer": "Customer",
+      "packetsPct": "{{count}} packets ({{pct}}%)",
+      "agent": "Agent"
     },
     "journey": {
       "title": "Call journey",
@@ -343,7 +355,125 @@
     "recordingForbidden": "You are not allowed to play this recording",
     "exportCsv": "Download CSV",
     "exportCsvHint": "Download these calls as a CSV file (up to 50,000 rows)",
-    "exportFailed": "Could not download the CSV file."
+    "exportFailed": "Could not download the CSV file.",
+    "speed": "Playback speed: {{rate}}×",
+    "qr": {
+      "verdict": {
+        "good": "Clear call",
+        "fair": "Some breakups",
+        "poor": "Bad audio",
+        "delay": "Noticeable delay",
+        "none": "Not measured"
+      },
+      "whereShort": {
+        "agent": "agent's internet",
+        "customer": "customer's side",
+        "both": "both sides"
+      },
+      "where": {
+        "agent": "Where the problem was: the agent's internet connection. The customer's side was clean.",
+        "customer": "Where the problem was: the customer's network or the carrier. The agent's connection was clean.",
+        "both": "Problems on both sides: the agent's connection and the customer's side."
+      },
+      "lost": "{{pct}}% lost",
+      "clean": "Clean",
+      "notMeasured": "not measured",
+      "notRecorded": "not recorded",
+      "nodeCall": "Call",
+      "carrier": "carrier",
+      "legend": "Top lane: the agent's voice travelling to the customer. Bottom lane: the customer's voice coming back.",
+      "legendSingle": "Top lane: audio arriving at the PBX. Bottom lane: audio the PBX sent.",
+      "singleNote": "This call is from before both sides were recorded, so these figures are for whichever side hung up first.",
+      "technical": "Technical details",
+      "summary": "Summary",
+      "noProblems": "No problems detected",
+      "mode": "Mode",
+      "overall": "Overall score",
+      "modes": {
+        "transcoding": "Transcoding",
+        "passthrough": "Pass-through",
+        "unknown": "Not recorded"
+      },
+      "colAgent": "Agent",
+      "colCustomer": "Customer",
+      "colCall": "Call (side not recorded)",
+      "name": "Name",
+      "duration": "Duration",
+      "codec": "Codec",
+      "rtt": "Round trip (ms)",
+      "mediaAddr": "Media address",
+      "signalAddr": "Signalling address",
+      "fromPbx": "Audio from PBX",
+      "toPbx": "Audio to PBX",
+      "score": "Score",
+      "loss": "Packet loss %",
+      "packets": "Packet count",
+      "jitter": "Jitter (ms)",
+      "grade": {
+        "good": "Good",
+        "fair": "Fair",
+        "poor": "Poor",
+        "none": ""
+      },
+      "dir": {
+        "agentToPbx": "Agent to PBX",
+        "pbxToAgent": "PBX to agent",
+        "pbxToCustomer": "PBX to customer",
+        "customerToPbx": "Customer to PBX",
+        "toPbx": "To PBX",
+        "fromPbx": "From PBX"
+      },
+      "delayMs": "{{ms}} ms delay"
+    },
+    "adv": {
+      "badTime": "Seconds, or m:ss",
+      "min": "At least",
+      "max": "At most",
+      "title": "Advanced search",
+      "hint": "Every field is optional and they combine. Call ID and Unique ID are exact and search all history.",
+      "callId": "Call ID (exact)",
+      "uniqueId": "Unique ID (exact, any leg)",
+      "number": "Number",
+      "did": "DID (the number dialled)",
+      "agent": "Agent extension",
+      "queue": "Queue",
+      "trunk": "Trunk",
+      "cause": "Hangup cause",
+      "any": "Any",
+      "endedBy": "Ended by",
+      "recording": "Recording",
+      "recorded": "Recorded",
+      "notRecorded": "Not recorded",
+      "duration": "Duration",
+      "talk": "Talk time",
+      "wait": "Wait (inbound)",
+      "reset": "Reset",
+      "apply": "Search",
+      "didShort": "DID",
+      "uniqueIdShort": "Unique ID",
+      "active": "{{count}} advanced filters",
+      "numberPh": "Caller or destination"
+    },
+    "cause": {
+      "16": "Normal clearing",
+      "17": "User busy",
+      "18": "No user responding",
+      "19": "No answer",
+      "20": "Subscriber absent",
+      "21": "Call rejected",
+      "1": "Unallocated number",
+      "3": "No route to destination",
+      "27": "Destination out of order",
+      "28": "Invalid number format",
+      "31": "Normal, unspecified",
+      "34": "No circuit available",
+      "38": "Network out of order",
+      "41": "Temporary failure",
+      "42": "Switching congestion",
+      "127": "Interworking, unspecified"
+    },
+    "masked": "Answered by another team",
+    "maskedHint": "This queue is shared: another team answered this call."
   },
   "recordings": {
     "loading": "Loading recordings…",
@@ -356,7 +486,8 @@
     "delete": "Delete recording",
     "deleteTitle": "Delete this recording?",
     "deleteMessage": "The recording of the call from {{from}} to {{to}} on {{when}} is deleted from the server. The call stays in Call History. This cannot be undone.",
-    "deleted": "Recording deleted."
+    "deleted": "Recording deleted.",
+    "fileMissing": "File missing"
   },
   "softphone": {
     "title": "Softphone",
@@ -428,8 +559,6 @@
     "addNewUser": "Add new user",
     "editUser": "Edit user",
     "updateUser": "Update user",
-    "extensionRequired": "Choose an extension for the new agent.",
-    "joinsYourGroups": "The new agent joins your groups automatically.",
     "addUser": "Add user",
     "noUsers": "No users yet. Add one above.",
     "loading": "Loading users...",
@@ -487,11 +616,37 @@
     "noMatches": "No users match \"{{query}}\"",
     "deleteTitle": "Delete user?",
     "searchExtension": "Search extension…",
-    "loginPasswordHint": "For signing in to OpDesk only. It does not change the SIP password.",
+    "loginPasswordHint": "For signing in to {{brand}} only. It does not change the SIP password.",
     "sipPassword": "New SIP password",
     "sipPasswordHint": "What phones and softphones register with. Leave blank to keep the current one. Changing it signs out every phone on the extension.",
     "sipPasswordRule": "The SIP password needs 8 to 64 characters, with letters and digits, and no spaces or quotes.",
-    "sipSaveFailed": "User saved, but changing the SIP password failed."
+    "sipSaveFailed": "User saved, but changing the SIP password failed.",
+    "usesSipPassword": "Same as the SIP password",
+    "useSipPasswordLabel": "Sign in to {{brand}} with the SIP password",
+    "useSipPasswordHint": "Off by default: the sign-in password and the SIP password are separate. On, the sign-in password is set to the SIP password when you save (the new one above, else the current one). Later SIP password changes do not change it again.",
+    "sipPasswordUnreadable": "Could not read the extension's SIP password. Type a sign-in password, or set a new SIP password.",
+    "sipPasswordTooShort": "The SIP password is shorter than 8 characters, too short to sign in with. Set a new SIP password, or type a sign-in password.",
+    "grant": {
+      "queue": "Queue",
+      "extension": "Extension",
+      "queues": "Queues",
+      "queuesHint": "The whole queue, whoever answers.",
+      "selectQueues": "Select queues",
+      "extensions": "Single extensions",
+      "extensionsHint": "One agent, without their whole group.",
+      "selectExtensions": "Select extensions",
+      "control": "May control",
+      "controlHint": "Unticked = view only: they see it and may listen (per the modes above), but cannot pause, log out, hang up or transfer."
+    },
+    "accessAll": "Everything",
+    "noAccess": "Nothing assigned",
+    "manyAssignments": "{{count}} assignments",
+    "team": "Team",
+    "teamLabel": "Group",
+    "teamHint": "One group per agent. A change applies from now on: calls before it stay with the old group.",
+    "teamNeedsExtension": "Link an extension first: an agent belongs to a group through their extension.",
+    "teamConflict": "Still in {{list}}: pick one to settle it.",
+    "grantsIntro": "What this supervisor is responsible for. A group covers its agents and queues (and their calls while they were in it); a queue or an extension assigned here covers it from today."
   },
   "groups": {
     "title": "All groups",
@@ -536,7 +691,30 @@
     "queuesCount_other": "{{count}} queues",
     "supervisorsCount_one": "{{count}} supervisor",
     "supervisorsCount_other": "{{count}} supervisors",
-    "deleteTitle": "Delete group?"
+    "deleteTitle": "Delete group?",
+    "history": {
+      "now": "now",
+      "start": "the start",
+      "title": "Group history of {{ext}}",
+      "none": "Never in a group",
+      "from": "From",
+      "to": "To",
+      "open": "Group history"
+    },
+    "archiveTitle": "Archive group?",
+    "archiveConfirm": "\"{{name}}\" disappears from the lists and its queues and supervisors are unlinked now. Its call history stays.",
+    "archive": "Archive",
+    "groupArchived": "Group archived",
+    "archiveHasAgents": "Move its agents to another group first",
+    "agentMoved": "Extension {{ext}} updated",
+    "viewOnly": "view only",
+    "inGroup": "in {{name}}",
+    "conflictsIntro": "These agents are still in more than one group (from before one group per agent). Pick the group each one belongs to:",
+    "keepIn": "Keep in {{name}}",
+    "noGroup": "No group",
+    "noGroupCount": "No group ({{count}})",
+    "supervisorsFromUsers": "Supervisors are assigned from their user (Users → Edit).",
+    "movingIn": "Saving moves {{list}} out of their current group, from now on. Their past calls stay with that group."
   },
   "supervisor": {
     "listen": {
@@ -633,7 +811,7 @@
         "uniqueid": "Unique ID"
       },
       "connection": "Connection",
-      "connectionSub": "Where OpDesk reaches your CRM and how it authenticates.",
+      "connectionSub": "Where {{brand}} reaches your CRM and how it authenticates.",
       "stored": "stored",
       "verifySSLDesc": "Turn off only for a CRM using a self-signed certificate.",
       "blockPrivate": "Block private / LAN addresses (strict SSRF)",
@@ -816,7 +994,7 @@
       "createdTitle": "API key created",
       "disable": "Disable",
       "editTitle": "Edit API key",
-      "emptyHintIntegrate": "Add one to integrate with OpDesk.",
+      "emptyHintIntegrate": "Add one to integrate with {{brand}}.",
       "emptyTitle": "No API keys yet",
       "enable": "Enable",
       "expires": "Expires",
@@ -858,7 +1036,14 @@
       },
       "selectedCount": "{{count}} selected",
       "updateFailed": "Failed to update API key",
-      "yourKey": "Your key"
+      "yourKey": "Your key",
+      "limit": "Limit to",
+      "limitHint": "Leave all three empty for all data. Otherwise the key reads only these groups, queues and extensions, with their whole history.",
+      "limitGroups": "Groups",
+      "limitQueues": "Queues",
+      "limitExtensions": "Extensions",
+      "limited": "{{count}} limited",
+      "allData": "All data"
     },
     "home": {
       "allSettings": "All settings",
@@ -867,7 +1052,8 @@
         "telephony": "Telephony & network",
         "recording": "Recording & compliance",
         "access": "Integrations & access",
-        "security": "Security"
+        "security": "Security",
+        "general": "General"
       },
       "desc": {
         "analytics": "SLA target, FCR window and short-abandon threshold.",
@@ -879,7 +1065,8 @@
         "codecs": "The codecs every extension offers, in order of preference.",
         "recordingPolicy": "Record calls by direction and extension; where the files live and how long they are kept.",
         "notReadyCodes": "Not-Ready reasons, the wrap-up ceiling and the daily shift reset.",
-        "firewall": "Allow only chosen countries (GeoIP) and ban addresses that keep failing to sign in (fail2ban)."
+        "firewall": "Allow only chosen countries (GeoIP) and ban addresses that keep failing to sign in (fail2ban).",
+        "branding": "Product name, tagline, logo and brand color shown across the app."
       },
       "noMatches": "No settings match your search.",
       "searchPlaceholder": "Search settings…",
@@ -892,14 +1079,17 @@
         "sla": "SLA target {{n}}s",
         "wakeHold": "{{n}}s hold",
         "geoip": "GeoIP · {{list}}",
-        "geoipOff": "GeoIP off"
+        "geoipOff": "GeoIP off",
+        "brandCustom": "Custom",
+        "brandDefault": "Default"
       },
       "title": {
         "apiKeys": "API keys",
         "mobileWake": "Mobile wake",
         "codecs": "Audio Codecs",
         "recording": "Call recording",
-        "firewall": "Firewall"
+        "firewall": "Firewall",
+        "branding": "Branding"
       }
     },
     "mobileWake": {
@@ -985,7 +1175,7 @@
       "vadFiles": "Voice activity files",
       "vadDelete": "Delete per-speaker files after analysis",
       "vadDeleteDesc": "The -sp1/-sp2 legs are only needed briefly to compute voice activity; on by default.",
-      "hookConflict": "Recording is switched on, but OpDesk is not the one recording: {{files}} already defines the PBX predial hooks (another call recorder is installed). The direction and extension switches below have no effect until that recorder is turned off."
+      "hookConflict": "Recording is switched on, but {{brand}} is not the one recording: {{files}} already defines the PBX predial hooks (another call recorder is installed). The direction and extension switches below have no effect until that recorder is turned off."
     },
     "webhooks": {
       "metaDirections": "{{method}} · {{active}}/{{total}} directions"
@@ -999,14 +1189,63 @@
       "shiftResetHelp": "At this time each day status timers restart and reports split here. Nobody is logged out of their queues. Anyone left idle in Available is signed off until they come back.",
       "wrapUpLoadFailed": "Could not read the wrap-up setting.",
       "shiftResetLoadFailed": "Could not read the shift reset time.",
-      "wrapUpOffSaved": "Wrap-up auto-release turned off: agents stay in wrap-up until they finish it.",
+      "wrapUpOffSaved": "Wrap-up has no time limit: agents stay in wrap-up until they finish it.",
       "wrapUpSaved": "Wrap-up ceiling set to {{n}} s. Applies from the next completed call.",
       "wrapUpSaveFailed": "Could not save the wrap-up setting.",
       "shiftResetSaved": "The day restarts at {{time}}.",
       "shiftResetOffSaved": "Daily shift reset turned off: status timers keep running.",
       "shiftResetSaveFailed": "Could not save the shift reset time.",
       "saving": "Saving…",
-      "save": "Save changes"
+      "save": "Save changes",
+      "wrapUpMode": "Wrap-up",
+      "wrapUpModeHelp": "After-call work after a queue call. Off: the agent is Ready the moment the call ends. Up to a time limit: paused for at most the seconds below, and they can finish sooner. Until the agent finishes: paused until they press Finish. Applies from the next completed call; turning it off also ends wrap-ups in progress.",
+      "wrapUpModeOff": "Off",
+      "wrapUpModeLimit": "Up to a time limit",
+      "wrapUpModeUnlimited": "Until the agent finishes",
+      "wrapUpLimitHelp": "Longest an agent stays in wrap-up before returning to Ready ({{min}}–{{max}} s).",
+      "wrapUpDisabledSaved": "Wrap-up turned off: agents go straight to Ready after every call."
+    },
+    "branding": {
+      "preview": "Preview",
+      "previewButton": "Primary action",
+      "previewLink": "Link and selected text",
+      "identity": "Name and tagline",
+      "name": "Product name",
+      "nameHint": "Shown in the header, on the sign-in page, in the browser tab and in sentences across the app. Empty uses {{def}}.",
+      "tagline": "Tagline",
+      "taglineHint": "The line under the name, the same in every language. Empty keeps the translated default.",
+      "logo": "Logo",
+      "uploadLogo": "Upload logo",
+      "replaceLogo": "Replace logo",
+      "removeLogo": "Remove",
+      "logoHint": "A square image: PNG, JPEG, WebP or SVG. Images are scaled to 256 × 256. Also used as the browser tab icon.",
+      "logoBadType": "Choose a PNG, JPEG, WebP or SVG image.",
+      "logoTooLarge": "This image is too large even after scaling. Try a simpler image or an SVG under 45 KB.",
+      "logoBadImage": "This file could not be read as an image.",
+      "color": "Brand color",
+      "colorDefault": "Default",
+      "customColor": "Custom color",
+      "colorAdjusted": "This color is made slightly lighter or darker in one of the themes so text on it stays readable.",
+      "save": "Save changes",
+      "saving": "Saving…",
+      "saved": "Branding saved. Everyone sees it the next time a page loads.",
+      "saveFailed": "Could not save the branding.",
+      "reset": "Reset to defaults",
+      "resetTitle": "Reset branding?",
+      "resetMessage": "The name, tagline, logo and color go back to the defaults for everyone.",
+      "resetDone": "Branding reset to the defaults.",
+      "preset": {
+        "blue": "Blue",
+        "teal": "Teal",
+        "green": "Green",
+        "indigo": "Indigo",
+        "purple": "Purple",
+        "rose": "Rose",
+        "orange": "Orange",
+        "slate": "Slate"
+      },
+      "hexCode": "Hex code",
+      "pickColor": "Pick a color"
     }
   },
   "time": {
@@ -1067,7 +1306,14 @@
     "allStatuses": "All statuses",
     "inCall": "In call",
     "latency": "Latency",
-    "account": "Account"
+    "account": "Account",
+    "chart": "Chart",
+    "table": "Table",
+    "viewAs": "Show {{name}} as",
+    "yes": "Yes",
+    "no": "No",
+    "on": "On",
+    "off": "Off"
   },
   "analytics": {
     "subtitle": "Call center performance metrics",
@@ -1079,7 +1325,13 @@
       "queues": "Queue performance",
       "agents": "Agent performance",
       "adherence": "Adherence",
-      "drilldown": "Drilldown"
+      "drilldown": "Drilldown",
+      "extensions": "Extensions",
+      "traffic": "Traffic",
+      "callers": "Callers & lines",
+      "quality": "Call quality",
+      "people": "People",
+      "activity": "Activity & adherence"
     },
     "period": {
       "last7": "Last 7 days",
@@ -1128,7 +1380,8 @@
       "offered": "Offered",
       "detailTitle": "Queue detail",
       "allQueues": "All queues",
-      "waitTitle": "How long callers waited"
+      "waitTitle": "How long callers waited",
+      "waited": "Waited"
     },
     "agents": {
       "rank": "#",
@@ -1136,7 +1389,12 @@
       "trend7d": "7d trend",
       "agents": "agents",
       "compareTitle": "Compare agents",
-      "compareBy": "Compare by"
+      "compareBy": "Compare by",
+      "missed": "Missed",
+      "missedNotRatedTip": "Left out of the answer rate",
+      "missedBusy": "{{n}} on another call",
+      "missedShort_one": "{{n}} short ring",
+      "missedShort_other": "{{n}} short rings"
     },
     "drilldown": {
       "title": "Drilldown explorer",
@@ -1176,7 +1434,10 @@
       "saved": "Saved!",
       "saveFailed": "Failed to save",
       "unitDays": "days",
-      "unitSeconds": "seconds"
+      "unitSeconds": "seconds",
+      "countingTitle": "What the reports count",
+      "countInternal": "Count internal calls",
+      "countInternalHint": "Calls between extensions. Off: they leave every report and chart, and the Internal figures are hidden. Call History still lists them."
     },
     "directions": {},
     "overview": {
@@ -1185,7 +1446,22 @@
       "queueService": "Queue service",
       "viaQueue": "Queue",
       "direct": "Direct",
-      "byHour": "Calls by hour of day"
+      "byHour": "Calls by hour of day",
+      "byDid": "Inbound calls by DID",
+      "did": "DID",
+      "traffic": "Traffic & Patterns",
+      "viewVolume": "Volume",
+      "viewHours": "Busiest hours",
+      "viewHeatmap": "Week heatmap",
+      "viewDid": "By DID",
+      "heatAll": "All calls",
+      "heatUnanswered": "Unanswered",
+      "statusMix": "Call results",
+      "whoEnded": "Who ended the call",
+      "calls": "Calls",
+      "share": "Share",
+      "answeredCalls": "{{count}} answered calls",
+      "heatCell": "{{day}} {{hour}}: {{count}} calls ({{missed}} inbound unanswered)"
     },
     "tip": {
       "agents": {
@@ -1216,6 +1492,9 @@
         "slaContribution": {
           "text": "How often this agent picked up queue calls in time. Blank if they take no queue calls.",
           "formula": "answered in time ÷ queue calls answered"
+        },
+        "missed": {
+          "text": "Inbound calls that rang this agent and were not answered. A ring while they were already on another call, or one shorter than the Short-abandon setting, is still listed here but left out of the answer rate."
         }
       },
       "kpi": {
@@ -1244,6 +1523,18 @@
         },
         "byHour": {
           "text": "Every call in the period by the hour it started — inbound, outbound and internal: the busiest hours of the day."
+        },
+        "byDid": {
+          "text": "Inbound calls per number the caller dialled, with the inbound route name the PBX gives it: which lines bring the calls."
+        },
+        "traffic": {
+          "text": "The period's calls over time and through the week: volume per day, how inbound calls ended, the busiest hours, a weekday by hour heatmap, and the lines (DIDs) they came in on."
+        },
+        "statusMix": {
+          "text": "Every call in the period by how it ended, the same results Call History shows. A bar opens those calls."
+        },
+        "whoEnded": {
+          "text": "Answered customer calls by who hung up: the agent, the customer, or the system (a transfer, a timeout). Not recorded when the call's hang-up records do not say."
         }
       },
       "queues": {
@@ -1278,6 +1569,20 @@
         "status": {
           "text": "How the call ended, in the same words Call History uses."
         }
+      },
+      "extensions": {
+        "total": {
+          "text": "Every call this extension took part in: inbound, outbound and internal."
+        },
+        "missed": {
+          "text": "Inbound calls that rang this extension and were not answered."
+        },
+        "outAns": {
+          "text": "Outbound calls the other side picked up."
+        },
+        "internal": {
+          "text": "Calls to or from another extension; a call between two extensions counts for both."
+        }
       }
     },
     "export": {
@@ -1288,7 +1593,9 @@
       "trendTitle": "Calls per day as a CSV file",
       "queuesTitle": "Every queue’s figures as a CSV file",
       "heatmapTitle": "Calls by weekday and hour as a CSV file",
-      "agentsTitle": "Every agent’s figures as a CSV file"
+      "agentsTitle": "Every agent’s figures as a CSV file",
+      "excel": "Excel",
+      "pdfTitle": "Print this page or save it as a PDF"
     },
     "agentCalls": {
       "open": "Show this agent’s calls",
@@ -1296,10 +1603,212 @@
       "other": "Not connected",
       "otherHint": "The other end never picked up, was busy or unreachable, or the line failed",
       "missedHint": "Rang this agent and they did not take it, including calls a colleague answered",
+      "missedHintMine": "Rang you and nobody answered: the caller gave up or the call rang out",
       "number": "Number",
       "takenBy": "Taken by {{id}}",
       "callCount_one": "{{count}} call",
       "callCount_other": "{{count}} calls"
+    },
+    "explore": {
+      "show": "Show these calls",
+      "openNamed": "Show the {{name}} calls",
+      "talked": "Answered (all conversations)",
+      "notTalked": "Unanswered (every outcome)",
+      "route": "Route",
+      "anyRoute": "Queue and direct",
+      "viaQueue": "Through a queue",
+      "direct": "Direct (inbound)",
+      "open": "Show these calls"
+    },
+    "my": {
+      "split": "{{in}} in · {{out}} out",
+      "notRated": "{{n}} not counted in your answer rate (on another call or a short ring)",
+      "trend": "Answered calls, last 7 days",
+      "calls": "My calls"
+    },
+    "endedBy": {
+      "agent": "Agent",
+      "customer": "Customer",
+      "system": "System",
+      "unknown": "Not recorded"
+    },
+    "extensions": {
+      "title": "Extension performance",
+      "count": "{{count}} extensions",
+      "export": "Every extension’s figures as a CSV file",
+      "search": "Search extension or name",
+      "outAnswered": "Out answered"
+    },
+    "people": {
+      "person": "Person",
+      "sla": "SLA %",
+      "compareTitle": "Compare people",
+      "title": "People",
+      "kindFilter": "Show",
+      "search": "Search name or extension",
+      "shortRings": "{{count}} short",
+      "whileBusy": "{{count}} while busy",
+      "count": "{{agents}} agents · {{extensions}} extensions",
+      "all": "All ({{n}})",
+      "agents": "Agents ({{n}})",
+      "extensions": "Extensions ({{n}})",
+      "back": "All people",
+      "short": "short",
+      "busy": "while busy",
+      "agent": "Agent",
+      "extension": "Extension"
+    },
+    "person": {
+      "overview": "Overview",
+      "activity": "Activity & timeline",
+      "calls": "Calls",
+      "queues": "Queues",
+      "queueCalls": "Calls",
+      "mes": "Call quality",
+      "byHour": "Calls by hour",
+      "inAnswered": "Inbound answered",
+      "byDay": "Calls by day",
+      "timeline": "Timeline",
+      "queueChip": "Queue {{q}}",
+      "mesHint": "{{n}} legs measured"
+    },
+    "dist": {
+      "hour": "Hour",
+      "answerPct": "Answered %",
+      "avgWait": "Avg wait",
+      "maxWait": "Max wait",
+      "avgTalk": "Avg talk",
+      "maxWaiting": "Most waiting",
+      "title": "Call distribution",
+      "by": "Group by",
+      "window": "Time window",
+      "from": "From",
+      "to": "To",
+      "summary": "{{total}} calls, at most {{peak}} waiting at once",
+      "dow": "Weekday",
+      "day": "Day",
+      "week": "Week",
+      "month": "Month",
+      "didPick": "Line (DID)",
+      "allDids": "Every line",
+      "did": "Line (DID)"
+    },
+    "activity": {
+      "none": "No activity recorded in this period",
+      "sessions": "Sessions",
+      "registered": "Phone registered",
+      "loggedIn": "Logged in",
+      "available": "Available",
+      "idle": "Idle",
+      "onCall": "On call",
+      "wrap": "Wrap-up",
+      "paused": "Paused",
+      "dnd": "DND",
+      "occupancy": "Occupancy",
+      "rona": "Rings not answered",
+      "rejected": "Rings declined",
+      "pauses": "Pauses by reason",
+      "reason": "Reason",
+      "productive": "Productive",
+      "time": "Time",
+      "stillIn": "Still in",
+      "queueLogin": "Logged into queues",
+      "title": "Activity & adherence",
+      "productiveShort": "Productive",
+      "summary": "Summary",
+      "breakPart": "break {{t}}"
+    },
+    "service": {
+      "answered": "Answered by wait",
+      "abandoned": "Abandoned by wait",
+      "causes": "Why calls were not answered",
+      "noneUnanswered": "Every inbound call was answered",
+      "calls": "Calls",
+      "endedBy": "Ended by",
+      "length": "Call length",
+      "lengthDesc": "Answered customer calls by talk time",
+      "talk": "Talk time",
+      "position": "Queue position at abandon",
+      "positionDesc": "Where in the queue callers were when they hung up",
+      "positionNone": "Not available: the PBX does not write its queue log to the database",
+      "positionCol": "Position",
+      "movedUp": "Moved up first",
+      "positionShort": "No queue log",
+      "longer": "Longer",
+      "within": "Within",
+      "delta": "In this step",
+      "answeredDesc": "{{n}} inbound calls answered",
+      "abandonedDesc": "{{n}} callers gave up",
+      "cumulative": "{{pct}} so far"
+    },
+    "callers": {
+      "number": "Number",
+      "last": "Last call",
+      "trunk": "Trunk",
+      "peak": "Busiest (calls at once)",
+      "from": "From",
+      "to": "To",
+      "transfers": "Transfers",
+      "blind": "Blind",
+      "attended": "Attended",
+      "callers": "Callers",
+      "destinations": "Destinations",
+      "dids": "Lines (DIDs)",
+      "trunks": "Trunks",
+      "unique": "Callers",
+      "repeat": "Called more than once",
+      "uniqueDest": "Numbers called",
+      "didCount": "Lines used",
+      "view": "Show",
+      "trunksAdmin": "Trunks carry the whole PBX’s calls, so only an admin sees them.",
+      "noTransfers": "No transfers recorded in this period",
+      "repeatCalls": "{{n}} calls"
+    },
+    "quality": {
+      "legs": "Legs",
+      "poor": "Poor",
+      "jitter": "Jitter",
+      "loss": "Loss",
+      "rtt": "Round trip",
+      "leg": "Leg",
+      "agentLeg": "Extension",
+      "carrierLeg": "Carrier",
+      "codec": "Codec",
+      "none": "No call quality was measured in this period",
+      "title": "Call quality",
+      "good": "Good",
+      "fair": "Fair",
+      "byExtension": "By extension",
+      "byTrunk": "By trunk",
+      "worst": "Worst calls",
+      "noPoor": "No poor calls in this period"
+    },
+    "intervals": {
+      "interval": "Interval",
+      "offered": "Offered",
+      "queueLogin": "Queue login",
+      "pause": "Pause",
+      "event": "Event",
+      "start": "Start",
+      "end": "End",
+      "title": "Queue intervals",
+      "history": "Queue login and pause history",
+      "noHistory": "No queue logins or pauses in this period"
+    },
+    "slice": {
+      "number": "Number {{v}}",
+      "did": "DID {{v}}",
+      "hour": "{{v}}:00 – {{v}}:59",
+      "remove": "Remove filter {{v}}"
+    },
+    "dow": {
+      "mon": "Mon",
+      "tue": "Tue",
+      "wed": "Wed",
+      "thu": "Thu",
+      "fri": "Fri",
+      "sat": "Sat",
+      "sun": "Sun"
     }
   },
   "agent": {
@@ -1563,7 +2072,7 @@
     "order": "Sort order",
     "productiveHint": "Counts as paid work (e.g. Meeting, Training) rather than a break in adherence.",
     "activeHint": "Inactive codes are hidden from the agent picker.",
-    "systemHint": "Used by OpDesk itself; it cannot be edited or deleted.",
+    "systemHint": "Used by {{brand}} itself; it cannot be edited or deleted.",
     "reservedCode": "Codes starting with __ are reserved for the system.",
     "window": "Break window",
     "windowMinutes": "{{count}} min",
@@ -1649,7 +2158,7 @@
     "upload": "Upload",
     "keepExisting": "Keep existing",
     "title": "Mobile wake",
-    "description": "Wake a closed mobile softphone for incoming calls (RFC 8599). The phone puts its push token in its SIP REGISTER; OpDesk pushes it, holds the call until it re-registers, then lets it ring.",
+    "description": "Wake a closed mobile softphone for incoming calls (RFC 8599). The phone puts its push token in its SIP REGISTER; {{brand}} pushes it, holds the call until it re-registers, then lets it ring.",
     "recommended": "Recommended app: Medut Softphone",
     "general": "Mobile wake",
     "enabledHint": "Before an extension with a push binding is dialed, push it and hold the call while the app wakes up.",
@@ -1692,7 +2201,7 @@
     "sipPassword": "Change SIP password",
     "showNewQr": "Show the new mobile QR",
     "sipNote": "Every phone and softphone on your extension signs out and has to sign in again with the new password (scan the new QR).",
-    "current": "Current OpDesk password",
+    "current": "Current {{brand}} password",
     "currentSipHint": "Your sign-in password, to confirm it is you.",
     "newSip": "New SIP password",
     "new": "New password",
@@ -1707,8 +2216,8 @@
   "profile": {
     "title": "My profile",
     "accountDesc": "Your sign-in details.",
-    "languageDesc": "The language OpDesk is shown in on this browser.",
-    "passwordDesc": "The password you sign in to OpDesk with.",
+    "languageDesc": "The language {{brand}} is shown in on this browser.",
+    "passwordDesc": "The password you sign in to {{brand}} with.",
     "sipDesc": "The password your phones and softphones register with.",
     "qrDesc": "Scan with Medut Softphone to add your extension."
   },
@@ -1741,6 +2250,7 @@
       "ringing": "Ringing",
       "waiting": "Calls waiting",
       "peopleReached": "{{reached}} of {{people}} numbers reached",
+      "totalSplit": "{{in}} in · {{out}} out",
       "totalSplitInternal": "{{in}} in · {{out}} out · {{internal}} internal"
     },
     "now": "Now",
@@ -1864,7 +2374,9 @@
     "password": "Password",
     "fullName": "Full name",
     "role": "Role",
-    "phoneNumber": "Phone number"
+    "phoneNumber": "Phone number",
+    "date": "Date",
+    "hour": "Hour"
   },
   "direction": {
     "inbound": "Inbound",
@@ -1912,8 +2424,16 @@
       "delete": "Delete",
       "apply": "Apply",
       "login": "Sign in",
-      "logout": "Sign out"
-    }
+      "logout": "Sign out",
+      "live": "Live action",
+      "denied": "Refused",
+      "play": "Played",
+      "download": "Downloaded",
+      "export": "Exported"
+    },
+    "retention": "Keep entries for",
+    "retentionDays": "Keep {{count}} days",
+    "retentionFailed": "Could not save how long entries are kept."
   },
   "firewall": {
     "unknownCountry": "Unknown",
@@ -1933,7 +2453,7 @@
       "noData": "No country data yet: use Update data",
       "you": "You: {{ip}}",
       "missingTool": "{{tool}} is not installed on this server; GeoIP filtering cannot be applied.",
-      "conflicts": "Also running: {{list}}. It may reset the rules; OpDesk re-checks them every 5 minutes.",
+      "conflicts": "Also running: {{list}}. It may reset the rules; {{brand}} re-checks them every 5 minutes.",
       "title": "Country allow-list",
       "description": "Only the countries below can open new connections to this server, on every port (SIP, RTP, web, SSH). Replies to connections the server makes, LAN addresses and the trusted list always get through.",
       "enable": "Filter by country",
@@ -1960,7 +2480,7 @@
       "bannedAt": "Banned",
       "until": "Until",
       "unban": "Unban",
-      "opdeskLogins": "OpDesk logins",
+      "opdeskLogins": "{{brand}} logins",
       "maxretry": "Max retries",
       "findtime": "Window",
       "bantime": "Ban time",
@@ -1975,7 +2495,7 @@
       "banIp": "Ban an address",
       "ban": "Ban",
       "jails": "Jails",
-      "jailsHint": "An address that fails \"Max retries\" times within \"Window\" is banned on every port for \"Ban time\". The opdesk jail watches failed OpDesk sign-ins and rejected API keys.",
+      "jailsHint": "An address that fails \"Max retries\" times within \"Window\" is banned on every port for \"Ban time\". The opdesk jail watches failed {{brand}} sign-ins and rejected API keys.",
       "editTitle": "Jail: {{jail}}",
       "maxretryHint": "Failures before a ban. 1 to 1000.",
       "findtimeSecs": "Window (seconds)",
@@ -2002,7 +2522,7 @@
       "time": "Time",
       "event": "Event",
       "detail": "Jail / user",
-      "description": "Failed OpDesk sign-ins and rejected API keys, and what fail2ban detected, banned and unbanned. Newest first.",
+      "description": "Failed {{brand}} sign-ins and rejected API keys, and what fail2ban detected, banned and unbanned. Newest first.",
       "empty": "No security events yet.",
       "files": "Files on the server:"
     }
@@ -2031,7 +2551,8 @@
     "queuesDnd": "Out while DND is on · restored after",
     "timeline": "Open timeline",
     "calls": "Calls today",
-    "call": "Call {{ext}}"
+    "call": "Call {{ext}}",
+    "viewOnly": "View only: you can watch this extension, not change it."
   },
   "extCard": {
     "registered": "Registered",
@@ -2050,5 +2571,14 @@
     "available": "set you Available",
     "dndOff": "turned your DND off",
     "dndOn": "turned on Do Not Disturb for you"
+  },
+  "ws": {
+    "connected": "Connected to server",
+    "notConnected": "Not connected to server"
+  },
+  "export": {
+    "csv": "CSV",
+    "excel": "Excel",
+    "download": "Download as {{format}}"
   }
 }

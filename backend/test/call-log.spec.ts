@@ -12,6 +12,7 @@ jest.mock('../src/db/db-manager', () => ({
   celIvrStepsByLinkedid: jest.fn(async () => []),
   getIvrNamesFromDb: jest.fn(async () => ({})),
   getSupervisionBySpyKeys: jest.fn(async () => ({})),
+  getCallLegQosByLinkedids: jest.fn(async () => ({})),
   getSupervisionTargets: jest.fn(async () => ({})),
   getCdrByLinkedid: jest.fn(),
   getAgentNameByExtension: jest.fn(async () => null),
@@ -23,12 +24,15 @@ jest.mock('../src/services/recording', () => ({
 }));
 
 import * as dbm from '../src/db/db-manager';
+import { setTrunkNames } from '../src/core/pbx-trunks';
 import {
   buildCallJourneyFromCdr,
   callLog,
+  channelParty,
   classifyCdrDirection,
   convertChannelToExtension,
   crmIdentityFromCdr,
+  trunkOfChannel,
 } from '../src/services/call-log';
 
 const mocked = (fn: unknown) => fn as jest.Mock;
@@ -83,6 +87,13 @@ describe('classifyCdrDirection', () => {
     expect(classifyCdrDirection(QUEUE_CALL[0])).toBe('IN');
     expect(classifyCdrDirection({ src: '100', dst: '01001234567', dcontext: 'from-internal', dstchannel: 'PJSIP/trunk1-1' })).toBe('OUT');
   });
+
+  it('an outbound call whose src is the trunk caller ID is still outbound', () => {
+    // FreePBX rewrote src to the route's caller ID; the origin channel is extension 100's.
+    expect(classifyCdrDirection({
+      src: '0225550100', dst: '01001234567', dcontext: 'from-internal', channel: 'PJSIP/100-00000007', dstchannel: 'PJSIP/carrier-00000008',
+    })).toBe('OUT');
+  });
 });
 
 describe('callLog rows', () => {
@@ -92,6 +103,18 @@ describe('callLog rows', () => {
     first_lastapp: 'Dial', duration: 4, billsec: 0, disposition: 'BUSY', channel: 'Local/100@from-internal-00000000;2',
     recordingfile: null, cnam: '', uniqueid: '1792247515.1', linkedid: '1792247515.0', userfield: '',
     call_journey_count: 1, call_app: 'direct', ...over,
+  });
+
+  it('outbound From is the extension that dialled, not the trunk caller ID in src', async () => {
+    mocked(dbm.getCallLogFromDb).mockResolvedValue([row({
+      src: '0225550100', dst: '01001234567', dcontext: 'from-internal', channel: 'PJSIP/100-00000007',
+      dstchannel: 'PJSIP/carrier-00000008', last_channel: 'PJSIP/carrier-00000008', lastapp: 'Dial', disposition: 'ANSWERED', billsec: 30,
+    })]);
+    mocked(dbm.celHangupsByLinkedid).mockResolvedValue({});
+    const [r] = await callLog({ dateFrom: '2026-10-17' });
+    expect(r.call_type).toBe('OUT');
+    expect(r.src).toBe('100');
+    expect(r.phone_number).toBe('01001234567');
   });
 
   it('status, ended_by and agent from CEL; disposition stays raw', async () => {
@@ -262,5 +285,45 @@ describe('crmIdentityFromCdr', () => {
   it('{} without CDR', async () => {
     mocked(dbm.getCdrByLinkedid).mockResolvedValue([]);
     expect(await crmIdentityFromCdr('x')).toEqual({});
+  });
+});
+
+describe('numeric trunks and Local helper channels', () => {
+  beforeEach(() => setTrunkNames(['4321']));
+  afterEach(() => setTrunkNames([]));
+
+  it.each([
+    ['SIP/4321-00000002', 'PJSIP/201-00000001', '201'], // outbound via a numeric trunk
+    ['Local/92010509999999@from-internal-00000001;1', 'PJSIP/201-00000001', '201'], // failed before the trunk
+    ['SIP/2001-0000abcd', '', '2001'], // a real 4-digit extension: unchanged
+  ])('agent of (%s, %s) is %s', (dst, ch, expected) => {
+    expect(convertChannelToExtension(dst, ch)).toBe(expected);
+  });
+
+  it('the trunk column and "ended by" name the numeric trunk as a trunk', () => {
+    expect(trunkOfChannel('SIP/4321-00000002')).toBe('4321');
+    expect(channelParty('SIP/4321-00000002')).toEqual(['customer', null]);
+    // An unknown all-digit peer is still an extension's phone.
+    expect(trunkOfChannel('SIP/2001-00000002')).toBeNull();
+    expect(channelParty('SIP/2001-00000002')).toEqual(['agent', '2001']);
+  });
+
+  it('calls arriving on a numeric trunk are inbound', () => {
+    const q = { src: '0551234567', dst: '600', dcontext: 'ext-queues', dstchannel: 'PJSIP/201-00000003', first_lastapp: 'Queue', lastapp: 'Dial' };
+    expect(classifyCdrDirection({ ...q, channel: 'SIP/4321-00000001' })).toBe('IN');
+    expect(classifyCdrDirection({ src: '0551234567', dst: '201', dcontext: 'from-did-direct', channel: 'SIP/4321-00000001', dstchannel: 'PJSIP/201-00000002', lastapp: 'Dial' })).toBe('IN');
+  });
+
+  it('without a trunk list, a long Local number is still not an agent', () => {
+    setTrunkNames([]);
+    expect(convertChannelToExtension('Local/92010509999999@from-internal-00000001;1', 'PJSIP/201-00000001')).toBe('201');
+  });
+});
+
+describe('an extension dialling a queue', () => {
+  it('gets one direction, answered or not (queue summary = drilldown)', () => {
+    const q = { src: '203', dst: '600', dcontext: 'ext-queues', channel: 'PJSIP/203-00000001', dstchannel: 'PJSIP/201-00000002', first_lastapp: 'Queue' };
+    expect(classifyCdrDirection({ ...q, lastapp: 'Dial' })).toBe('IN'); // a member answered
+    expect(classifyCdrDirection({ ...q, lastapp: 'Queue' })).toBe('IN'); // nobody answered
   });
 });

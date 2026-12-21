@@ -1,8 +1,10 @@
 import { useState, FormEvent } from 'react';
-import { Radio, LogIn, Loader2 } from 'lucide-react';
+import { LogIn, Loader2 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { setToken, setUser } from '../auth';
 import { messageFrom } from '../lib/api';
+import { useBranding } from '../contexts/BrandingContext';
+import { BrandMark } from './BrandMark';
 import { Alert, Card, FormField, FormRow } from './ui';
 
 type Props = {
@@ -11,6 +13,7 @@ type Props = {
 
 export function Login({ onSuccess }: Props) {
   const { t } = useTranslation();
+  const brand = useBranding();
   const [login, setLogin] = useState('');
   const [password, setPassword] = useState('');
   const [error, setError] = useState<string | null>(null);
@@ -53,21 +56,26 @@ export function Login({ onSuccess }: Props) {
     <div className="login-page">
       <Card
         className="login-panel"
-        icon={Radio}
-        title={t('app.title')}
-        description={t('login.subtitle')}
+        iconNode={<BrandMark className="login-logo" />}
+        title={brand.name}
+        description={brand.branding.tagline || t('login.subtitle')}
       >
         <form onSubmit={handleSubmit} noValidate>
           <FormRow single>
             <FormField label={t('login.extensionLabel')} htmlFor="login-user">
               <input
                 id="login-user"
+                aria-label={t('login.extensionLabel')}
+                aria-invalid={!!error}
                 type="text"
                 className="form-input"
                 placeholder={t('login.extensionPlaceholder')}
                 value={login}
                 onChange={(e) => setLogin(e.target.value)}
                 autoComplete="username"
+                // The sign-in screen has one task and this is its first field: starting the
+                // caret here is what people expect, and nothing on the page is skipped over.
+                // eslint-disable-next-line jsx-a11y/no-autofocus
                 autoFocus
                 disabled={loading}
               />
@@ -77,6 +85,8 @@ export function Login({ onSuccess }: Props) {
             <FormField label={t('fields.password')} htmlFor="login-password">
               <input
                 id="login-password"
+                aria-label={t('fields.password')}
+                aria-invalid={!!error}
                 type="password"
                 className="form-input"
                 placeholder={t('fields.password')}
