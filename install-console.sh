@@ -2224,3 +2224,27 @@ else
     echo -e "Installation finished. OpDesk will start automatically on boot."
     echo -e "Start it now with: ${GREEN}sudo systemctl start opdesk${NC}\n"
 fi
+
+# VOIPIRAN web access summary
+_web_ip="${LOCAL_IP_ADDR:-}"
+if [[ ! "$_web_ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ || "$_web_ip" == 127.* ]]; then
+    _web_ip=""
+    if command -v ip >/dev/null 2>&1; then
+        _web_ip=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for (i=1; i<=NF; i++) if ($i == "src") {print $(i+1); exit}}')
+    fi
+    if [[ ! "$_web_ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ || "$_web_ip" == 127.* ]]; then
+        _web_ip=$(hostname -I 2>/dev/null | awk '{for (i=1; i<=NF; i++) if ($i ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ && $i !~ /^127\./) {print $i; exit}}')
+    fi
+fi
+
+echo ""
+echo -e "${BLUE}WEB ACCESS:${NC}"
+printf '  HTTPS port:    %s\n' "$NGINX_HTTPS_PORT"
+if [[ -n "$_web_ip" ]]; then
+    printf '  Open in browser: https://%s:%s\n' "$_web_ip" "$NGINX_HTTPS_PORT"
+else
+    echo "  Local IP could not be detected. Use the Issabel server IP with the HTTPS port above."
+fi
+if [[ -n "${OPDESK_DOMAIN:-}" && "$OPDESK_DOMAIN" != "$_web_ip" ]]; then
+    printf '  Domain URL:     https://%s:%s\n' "$OPDESK_DOMAIN" "$NGINX_HTTPS_PORT"
+fi
