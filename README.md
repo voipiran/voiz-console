@@ -98,63 +98,28 @@ A real-time operator panel for **Asterisk PBX** (Issabel 5 / FreePBX 16 and 17),
 
 ## Install
 
-**Native (recommended)**: run on the PBX server.
+For the Voiz Console distribution on Issabel 5, use the bundled
+**install-console.sh** installer. It uses the prebuilt frontend and the
+Issabel assets in this repository.
 
-```bash
-curl -fsSLO https://raw.githubusercontent.com/Ibrahimgamal99/OpDesk/main/install.sh
-chmod +x install.sh
+On the PBX server, extract the repository archive into a new directory,
+then run the installer from that directory.
 
-sudo ./install.sh                                                                  # LAN, self-signed certificate
-sudo OPDESK_DOMAIN=opdesk.example.com OPDESK_LE_EMAIL=admin@example.com ./install.sh   # public, Let's Encrypt
-```
+~~~bash
+cd /opt
+sudo curl -fL https://github.com/voipiran/voiz-console/archive/refs/heads/main.tar.gz -o voiz-console.tar.gz
+sudo mkdir -p /opt/voiz-console
+sudo tar -xzf voiz-console.tar.gz --strip-components=1 -C /opt/voiz-console
+cd /opt/voiz-console
+sudo bash install-console.sh
+~~~
 
-The installer clones to `/opt/OpDesk`. It sets up Node.js 24, the database user and schema, the AMI user, nginx, the certificate and the `opdesk` systemd service, then builds and starts OpDesk. Add `--yes` for an unattended run.
+The bundled assets target Issabel 5 / EL8 x86_64. The installer uses local
+assets by default. Its remote asset mode uses the VoIPiran mirror. Back up
+an existing installation before updating.
 
-Then:
-
-1. Open **`https://<server>`** (add `:8443` or whichever port you chose if it isn't 443).
-2. Sign in as **`admin`** with the password you entered, or the default `OpDesk@2026` if you pressed Enter. Change it from the profile menu.
-3. Under **Users**, link users to their extensions so they get a softphone.
-
-### Update
-
-```bash
-cd /opt/OpDesk && sudo ./install.sh                 # asks "1) update 2) uninstall": press Enter to update
-cd /opt/OpDesk && sudo ./install.sh --update --yes  # unattended
-```
-
-The installer pulls the latest code, keeps `backend/.env`, `cert/`, the HTTPS port and the domain, rebuilds, and restarts the `opdesk` service. Database changes are applied automatically when the backend starts. If a build fails, the previous build keeps running, so a failed update does not take OpDesk down.
-
-- The pull is fast-forward only: if files under `/opt/OpDesk` were edited on the server, the update stops. Run `git status` there to see them, then keep or discard them before updating.
-- Press **Ctrl+F5** in the browser after an update to load the new version.
-- Before restarting, the installer saves a copy of the OpDesk database to `/var/backups/opdesk-update-<date>/` (the last 5 are kept). To restore one, see [Updating](docs/guides/installation.md#updating) (stop the service and empty the database first).
-- Docker: back up first (`mysqldump --single-transaction OpDesk | gzip > opdesk-$(date +%F).sql.gz`), then `git pull && docker compose up --build -d`.
-
-#### Updating to the team scope release
-
-Group membership and supervisor scope now keep their dates, so who may see a past call never changes after the fact:
-
-- The first start copies the old group links into the new tables, all from "the beginning", so nobody loses what they saw, then drops the old tables. If the copy fails, nothing changes and it tries again on the next start.
-- An agent belongs to one group. Agents that were in several groups stay in all of them until an admin picks one (a banner on the Groups tab lists them).
-- Supervisors are assigned groups, queues and single extensions from their user, each with a **May control** switch (unticked = view and listen only).
-- Agents see their colleagues as presence only (status, break reason, DND).
-- API clients: user rows carry `grants` (supervisors) and `group_ids` (agents) instead of `agent_extensions` / `queue_names`; `PUT /api/settings/users/:id` takes `grants` / `group_id`; groups carry `supervisors` and `conflicts` instead of `user_ids`; deleting a group archives it (409 while it has agents); `PUT /api/settings/agent-membership/:ext` moves one agent. API keys can be limited with `grants`.
-
-More in the [installation guide](docs/guides/installation.md#updating). Upgrading from the Python backend (1.x)? See [the upgrade notes](docs/guides/installation.md#upgrading-from-the-python-backend-opdesk-1x).
-
-**To uninstall**, run `sudo ./install.sh --uninstall` ([what it removes](docs/guides/installation.md#uninstalling)).
-
-**Docker**:
-
-```bash
-git clone https://github.com/Ibrahimgamal99/OpDesk.git && cd OpDesk
-cp .env.example .env && nano .env
-docker compose up --build -d
-```
-
-The container uses host networking and serves HTTP on `127.0.0.1:8765`. Put nginx in front of it for TLS, using [`nginx/opdesk.conf.example`](nginx/opdesk.conf.example). The database user, schema and AMI user are created on the host: see [Docker](docs/guides/installation.md#option-b-docker).
-
-→ Full details, service commands and troubleshooting: **[Installation guide](docs/guides/installation.md)** · Settings and `.env`: **[Configuration guide](docs/guides/configuration.md)**
+The upstream install.sh remains available for reference. Use
+install-console.sh for the Voiz Console installation.
 
 ---
 
