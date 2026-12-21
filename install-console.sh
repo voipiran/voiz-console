@@ -344,6 +344,67 @@ SQL
 
 # --- Detect mode: fresh install vs update ---
 PROJECT_ROOT="/opt/OpDesk"
+
+# Read the existing application configuration without executing the .env file.
+console_env_value() {
+    local file="$1" key="$2" value
+    value=$(awk -v key="$key" 'index($0, key "=") == 1 {sub(/^[^=]*=/, ""); sub(/\r$/, ""); print; exit}' "$file")
+    if [[ ${#value} -ge 2 && ( ( "${value:0:1}" == '"' && "${value: -1}" == '"' ) || ( "${value:0:1}" == "'" && "${value: -1}" == "'" ) ) ]]; then
+        value="${value:1:${#value}-2}"
+    fi
+    printf '%s' "$value"
+}
+
+# Back up the application database before copying files or starting new code.
+backup_console_database() (
+    umask 077
+    local env_file="$1" db="$2" user password host port pbx_db cdr_db dump_command backup_dir backup_file
+    user=$(console_env_value "$env_file" DB_USER)
+    password=$(console_env_value "$env_file" DB_PASSWORD)
+    host=$(console_env_value "$env_file" DB_HOST)
+    port=$(console_env_value "$env_file" DB_PORT)
+    pbx_db=$(console_env_value "$env_file" DB_NAME)
+    cdr_db=$(console_env_value "$env_file" DB_CDR)
+    if [[ ! "$db" =~ ^[A-Za-z0-9_]+$ || "${db,,}" == asterisk || "${db,,}" == asteriskcdrdb || "${db,,}" == mysql || "${db,,}" == information_schema || "${db,,}" == performance_schema || "${db,,}" == sys || ( -n "$pbx_db" && "${db,,}" == "${pbx_db,,}" ) || ( -n "$cdr_db" && "${db,,}" == "${cdr_db,,}" ) ]]; then
+        echo "ERROR: Refusing to back up an invalid or PBX database as the console database." >&2
+        return 1
+    fi
+    if [[ -z "$user" || ! "${port:-3306}" =~ ^[0-9]+$ ]]; then
+        echo "ERROR: Existing console database credentials or port are invalid." >&2
+        return 1
+    fi
+    if command -v mysqldump >/dev/null 2>&1; then
+        dump_command=mysqldump
+    elif command -v mariadb-dump >/dev/null 2>&1; then
+        dump_command=mariadb-dump
+    else
+        echo "ERROR: Install mysqldump or mariadb-dump before updating the console." >&2
+        return 1
+    fi
+    command -v gzip >/dev/null 2>&1 || { echo "ERROR: gzip is required for the database backup." >&2; return 1; }
+    mkdir -p /var/backups || return 1
+    backup_dir=$(mktemp -d /var/backups/voiz-console-update-XXXXXXXX) || return 1
+    backup_file="$backup_dir/$db.sql.gz"
+    echo "Backing up console database $db before update..."
+    if ! (set -o pipefail; MYSQL_PWD="$password" "$dump_command" --no-defaults --protocol=TCP --host="${host:-localhost}" --port="${port:-3306}" --user="$user" --single-transaction --quick --databases "$db" | gzip > "$backup_file") || ! gzip -t "$backup_file"; then
+        rm -f -- "$backup_file"
+        rmdir -- "$backup_dir" 2>/dev/null || true
+        echo "ERROR: Console database backup failed. Update stopped before changing application files." >&2
+        return 1
+    fi
+    echo "Console database backup saved to $backup_file"
+)
+
+CONSOLE_APP_DB=OpDesk
+if [[ -f "$PROJECT_ROOT/backend/.env" ]]; then
+    CONSOLE_APP_DB=$(console_env_value "$PROJECT_ROOT/backend/.env" DB_OpDesk)
+    CONSOLE_APP_DB="${CONSOLE_APP_DB:-OpDesk}"
+    backup_console_database "$PROJECT_ROOT/backend/.env" "$CONSOLE_APP_DB" || exit 1
+elif [[ -d "$PROJECT_ROOT/.git" || -f /etc/systemd/system/opdesk.service ]]; then
+    echo "ERROR: Existing OpDesk installation has no backend/.env; cannot safely back up its database." >&2
+    exit 1
+fi
+
 if [ -d "$PROJECT_ROOT/.git" ]; then
     IS_UPDATE=true
 else
@@ -1734,11 +1795,11 @@ tee "$PROJECT_ROOT/nginx/opdesk.conf" > /dev/null <<NGINXEOF
 # upstream/map names are opdesk_-prefixed: they share nginx's global http{} namespace
 # with any other site on the box, and a duplicate name fails the whole config.
 upstream opdesk_app  { server 127.0.0.1:$PORT; keepalive 32; }
-upstream opdesk_asterisk_ws { server 127.0.0.1:8088; keepalive 16; }
+upstream opdesk_asterisk_ws { server 127.0.0.1:8088; }
 
 map \$http_upgrade \$opdesk_connection_upgrade {
     default upgrade;
-    ''      close;
+    ''      "";
 }
 
 # Route SIP WebSocket (Sec-WebSocket-Protocol: sip) to Asterisk; everything else to the app.
@@ -1759,6 +1820,8 @@ server {
     ssl_ciphers         HIGH:!aNULL:!MD5;
     ssl_session_cache   shared:SSL:10m;
     ssl_session_timeout 10m;
+
+    large_client_header_buffers 4 32k;
 
     location = /ws {
         proxy_pass         \$opdesk_root_proxy;
@@ -2017,7 +2080,7 @@ DB_USER=$DB_USER
 DB_PASSWORD=$DB_PASS
 DB_NAME=$DB_NAME
 DB_CDR=asteriskcdrdb
-DB_OpDesk=OpDesk
+DB_OpDesk=$CONSOLE_APP_DB
 
 ASTERISK_RECORDING_ROOT_DIR=/var/spool/asterisk/monitor/
 AMI_HOST=$AMI_HOST
@@ -2205,14 +2268,6 @@ echo -e "  Stop:          ${YELLOW}sudo systemctl stop opdesk${NC}"
 echo -e "  Restart:       ${YELLOW}sudo systemctl restart opdesk${NC}"
 echo -e "  Logs:          ${YELLOW}sudo journalctl -u opdesk -f${NC}"
 echo ""
-echo -e "${BLUE}ADMIN CREDENTIALS:${NC}"
-echo -e "  Username:      admin"
-if [ "$IS_UPDATE" != "true" ] && [ -n "$ADMIN_INIT_PASSWORD_HASH" ]; then
-    echo -e "  Password:      (as entered during installation)"
-else
-    echo -e "  Password:      (unchanged)"
-fi
-echo ""
 echo -e "${BLUE}COMMANDS:${NC}"
 echo -e "  Run App:       ${YELLOW}./start.sh${NC}"
 echo -e "  Config File:   ${YELLOW}cat $PROJECT_ROOT/backend/.env${NC}"
@@ -2247,4 +2302,13 @@ else
 fi
 if [[ -n "${OPDESK_DOMAIN:-}" && "$OPDESK_DOMAIN" != "$_web_ip" ]]; then
     printf '  Domain URL:     https://%s:%s\n' "$OPDESK_DOMAIN" "$NGINX_HTTPS_PORT"
+fi
+echo ""
+echo -e "${BLUE}ADMIN LOGIN:${NC}"
+echo "  Username:       admin"
+if [[ -n "$CCPANEL_ADMIN_HASH" ]]; then
+    echo "  Password:       VOIPIRAN Connect admin password"
+else
+    echo "  Password:       admin"
+    echo "  Change the default password after logging in."
 fi
