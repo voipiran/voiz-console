@@ -1,0 +1,37 @@
+name: OpDesk sync validation
+on:
+  push:
+    branches:
+      - test/opdesk-sync-2026-12-21
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.22.2'
+      - name: Check installation scripts
+        run: |
+          for script in install-console.sh install.sh start.sh voipiran-patch/apply.sh scripts/prepare-offline-assets.sh; do
+            bash -n "$script"
+          done
+          cd offline-assets/el8-x86_64/contactcenter-runtime
+          sha256sum -c SHA256SUMS
+      - name: Build frontend
+        working-directory: frontend
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build
+      - name: Install backend from bundled cache
+        run: |
+          mkdir -p "$RUNNER_TEMP/npm-cache"
+          tar -xzf offline-assets/el8-x86_64/contactcenter-runtime/npm-cache-linux-x64.tar.gz -C "$RUNNER_TEMP/npm-cache"
+          cd backend
+          npm ci --offline --cache "$RUNNER_TEMP/npm-cache" --no-audit --no-fund
+          npm run build
+      - name: Test backend
+        working-directory: backend
+        run: npm test -- --runInBand
